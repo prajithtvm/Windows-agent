@@ -125,19 +125,26 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
     setDraft(settings);
   }, [settings]);
 
+  useEffect(() => {
+    if (activeTab === "avatar" && isTauriRuntime() && savedAvatars.length === 0) {
+      skydeskApi
+        .listCustomAvatarPresets()
+        .then(setSavedAvatars)
+        .catch(() => {});
+    }
+  }, [activeTab, savedAvatars.length]);
+
   const refreshDiagnostics = useCallback(async (provider: AiProviderKind) => {
     if (!isTauriRuntime()) return;
-    const [ks, u, priv, sysVoices, avList] = await Promise.all([
+    const [ks, u, priv, sysVoices] = await Promise.all([
       skydeskApi.getApiKeyStatus(provider),
       skydeskApi.getUsageSummary(),
       skydeskApi.getPrivacyStatus(),
       skydeskApi.listSystemVoices(),
-      skydeskApi.listCustomAvatarPresets(),
     ]);
     setKeyStatus(ks);
     setUsage(u);
     setPrivacy(priv);
-    setSavedAvatars(avList);
 
     const webVoices: VoiceDeviceInfo[] =
       "speechSynthesis" in window

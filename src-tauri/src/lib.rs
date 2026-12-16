@@ -1204,38 +1204,45 @@ fn repo_avatars_dir() -> Option<PathBuf> {
 }
 
 #[tauri::command]
-fn list_custom_avatar_presets(state: State<'_, AppState>) -> Result<Vec<SavedCustomAvatar>, String> {
-    let mut dirs = vec![state.data_dir.join("avatars")];
-    if let Some(repo_dir) = repo_avatars_dir() {
-        if !dirs.contains(&repo_dir) {
-            dirs.push(repo_dir);
+async fn list_custom_avatar_presets(
+    state: State<'_, AppState>,
+) -> Result<Vec<SavedCustomAvatar>, String> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut dirs = vec![data_dir.join("avatars")];
+        if let Some(repo_dir) = repo_avatars_dir() {
+            if !dirs.contains(&repo_dir) {
+                dirs.push(repo_dir);
+            }
         }
-    }
 
-    let mut items = Vec::new();
-    let mut seen_ids = std::collections::HashSet::new();
-    for dir in dirs {
-        if !dir.exists() {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("json") {
-                if let Ok(raw) = std::fs::read_to_string(&p) {
-                    if let Ok(parsed) = serde_json::from_str::<SavedCustomAvatar>(&raw) {
-                        if seen_ids.insert(parsed.id.clone()) {
-                            items.push(parsed);
+        let mut items = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+        for dir in dirs {
+            if !dir.exists() {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                    if let Ok(raw) = std::fs::read_to_string(&p) {
+                        if let Ok(parsed) = serde_json::from_str::<SavedCustomAvatar>(&raw) {
+                            if seen_ids.insert(parsed.id.clone()) {
+                                items.push(parsed);
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    Ok(items)
+        items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(items)
+    })
+    .await
+    .map_err(|e| format!("Failed to load saved avatars: {e}"))?
 }
 
 #[tauri::command]
