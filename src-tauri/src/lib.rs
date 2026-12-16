@@ -1174,28 +1174,62 @@ fn save_custom_avatar_preset(
     };
     let meta_path = avatars_dir.join(format!("{id}.json"));
     let meta_json = serde_json::to_string_pretty(&entry).map_err(|e| e.to_string())?;
-    std::fs::write(&meta_path, meta_json)
+    std::fs::write(&meta_path, &meta_json)
         .map_err(|e| format!("Failed to save avatar metadata: {e}"))?;
+
+    // Mirror into repo-local `avatars/` when running from source so avatars can be committed to Git
+    if let Some(repo_avatars) = repo_avatars_dir() {
+        let _ = std::fs::create_dir_all(&repo_avatars);
+        let _ = std::fs::write(repo_avatars.join(format!("{id}.{ext}")), &raw_bytes);
+        let _ = std::fs::write(repo_avatars.join(format!("{id}.json")), &meta_json);
+    }
 
     Ok(entry)
 }
 
+fn repo_avatars_dir() -> Option<PathBuf> {
+    if let Ok(cwd) = std::env::current_dir() {
+        let direct = cwd.join("avatars");
+        if direct.is_dir() {
+            return Some(direct);
+        }
+        if let Some(parent) = cwd.parent() {
+            let up = parent.join("avatars");
+            if up.is_dir() {
+                return Some(up);
+            }
+        }
+    }
+    None
+}
+
 #[tauri::command]
 fn list_custom_avatar_presets(state: State<'_, AppState>) -> Result<Vec<SavedCustomAvatar>, String> {
-    let avatars_dir = state.data_dir.join("avatars");
-    if !avatars_dir.exists() {
-        return Ok(Vec::new());
+    let mut dirs = vec![state.data_dir.join("avatars")];
+    if let Some(repo_dir) = repo_avatars_dir() {
+        if !dirs.contains(&repo_dir) {
+            dirs.push(repo_dir);
+        }
     }
+
     let mut items = Vec::new();
-    let Ok(entries) = std::fs::read_dir(&avatars_dir) else {
-        return Ok(Vec::new());
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) == Some("json") {
-            if let Ok(raw) = std::fs::read_to_string(&p) {
-                if let Ok(parsed) = serde_json::from_str::<SavedCustomAvatar>(&raw) {
-                    items.push(parsed);
+    let mut seen_ids = std::collections::HashSet::new();
+    for dir in dirs {
+        if !dir.exists() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                if let Ok(raw) = std::fs::read_to_string(&p) {
+                    if let Ok(parsed) = serde_json::from_str::<SavedCustomAvatar>(&raw) {
+                        if seen_ids.insert(parsed.id.clone()) {
+                            items.push(parsed);
+                        }
+                    }
                 }
             }
         }
