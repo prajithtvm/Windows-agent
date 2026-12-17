@@ -184,12 +184,30 @@ pub async fn call_level3_cloud(
     api_key: &str,
     input: &PromptInput,
     cancel_flag: Arc<AtomicBool>,
+    on_chunk: impl FnMut(&str),
+) -> Result<CompletionResponse, String> {
+    call_level3_cloud_with_options(settings, api_key, input, None, false, None, cancel_flag, on_chunk)
+        .await
+}
+
+/// Configurable variant supporting low-temperature structured JSON mode and higher reasoning token budgets.
+pub async fn call_level3_cloud_with_options(
+    settings: &AiSettings,
+    api_key: &str,
+    input: &PromptInput,
+    temperature: Option<f32>,
+    json_mode: bool,
+    min_output_tokens: Option<u32>,
+    cancel_flag: Arc<AtomicBool>,
     mut on_chunk: impl FnMut(&str),
 ) -> Result<CompletionResponse, String> {
     if api_key.trim().is_empty() {
         return Err("No API key configured for the selected cloud provider. Add your API key in Settings -> AI Provider.".into());
     }
     let client = build_client(35)?;
+    let max_out_tokens = settings
+        .max_response_tokens
+        .max(min_output_tokens.unwrap_or(0));
 
     // Selective conversation history: keep last 8 turns without repeating old screenshots
     let recent: Vec<&ChatMessage> = input
@@ -225,15 +243,23 @@ pub async fn call_level3_cloud(
                 messages.push(json!({ "role": "user", "content": input.user_prompt }));
             }
 
+            let mut req_body = json!({
+                "model": settings.model,
+                "messages": messages,
+                "max_tokens": max_out_tokens,
+                "stream": true
+            });
+            if let Some(temp) = temperature {
+                req_body["temperature"] = json!(temp);
+            }
+            if json_mode {
+                req_body["response_format"] = json!({ "type": "json_object" });
+            }
+
             let resp = client
                 .post(format!("{base}/chat/completions"))
                 .bearer_auth(api_key)
-                .json(&json!({
-                    "model": settings.model,
-                    "messages": messages,
-                    "max_tokens": settings.max_response_tokens,
-                    "stream": true
-                }))
+                .json(&req_body)
                 .send()
                 .await
                 .map_err(|e| format!("Cloud AI request failed: {e}"))?;
@@ -297,17 +323,22 @@ pub async fn call_level3_cloud(
                 messages.push(json!({ "role": "user", "content": input.user_prompt }));
             }
 
+            let mut req_body = json!({
+                "model": settings.model,
+                "max_tokens": max_out_tokens,
+                "system": input.system_prompt,
+                "messages": messages,
+                "stream": true
+            });
+            if let Some(temp) = temperature {
+                req_body["temperature"] = json!(temp);
+            }
+
             let resp = client
                 .post("https://api.anthropic.com/v1/messages")
                 .header("x-api-key", api_key)
                 .header("anthropic-version", "2023-06-01")
-                .json(&json!({
-                    "model": settings.model,
-                    "max_tokens": settings.max_response_tokens,
-                    "system": input.system_prompt,
-                    "messages": messages,
-                    "stream": true
-                }))
+                .json(&req_body)
                 .send()
                 .await
                 .map_err(|e| format!("Anthropic request failed: {e}"))?;
@@ -359,7 +390,8 @@ pub async fn call_level3_cloud(
                     "parts": [{ "text": m.content }]
                 }));
             }
-            let mut parts = vec![json!({ "text": input.user_prompt })];
+            // Put visual screenshot before text instructions per Gemini multimodal best practices
+            let mut parts = Vec::new();
             if let Some(img) = &input.screenshot_base64_jpeg {
                 parts.push(json!({
                     "inline_data": {
@@ -368,6 +400,7 @@ pub async fn call_level3_cloud(
                     }
                 }));
             }
+            parts.push(json!({ "text": input.user_prompt }));
             contents.push(json!({ "role": "user", "parts": parts }));
 
             let active_model = resolve_gemini_model(&settings.model);
@@ -378,11 +411,19 @@ pub async fn call_level3_cloud(
                     DEFAULT_GEMINI_MODEL
                 );
             }
-            let url = build_gemini_endpoint(&active_model, api_key, true);
+            let stream_mode = !json_mode;
+            let url = build_gemini_endpoint(&active_model, api_key, stream_mode);
+            let mut gen_cfg = json!({ "maxOutputTokens": max_out_tokens });
+            if let Some(temp) = temperature {
+                gen_cfg["temperature"] = json!(temp);
+            }
+            if json_mode {
+                gen_cfg["responseMimeType"] = json!("application/json");
+            }
             let payload_body = json!({
                 "systemInstruction": { "parts": [{ "text": input.system_prompt }] },
                 "contents": contents,
-                "generationConfig": { "maxOutputTokens": settings.max_response_tokens }
+                "generationConfig": gen_cfg
             });
             let mut resp = client
                 .post(&url)
@@ -403,9 +444,14 @@ pub async fn call_level3_cloud(
                     && api_key.trim().starts_with("AQ.")
                     && url.contains("generativelanguage.googleapis.com")
                 {
-                    let vertex_url = format!(
-                        "https://aiplatform.googleapis.com/v1/publishers/google/models/{active_model}:streamGenerateContent?alt=sse"
-                    );
+                    let vertex_method = if stream_mode {
+                "streamGenerateContent?alt=sse"
+            } else {
+                "generateContent"
+            };
+            let vertex_url = format!(
+                "https://aiplatform.googleapis.com/v1/publishers/google/models/{active_model}:{vertex_method}"
+            );
                     log::info!(
                         "Gemini Developer API rejected AQ.* key ({}); retrying model '{}' on Vertex AI endpoint",
                         status,
@@ -452,43 +498,66 @@ pub async fn call_level3_cloud(
             }
 
             let mut full = String::new();
-            let mut stream = resp.bytes_stream();
-            let mut buf = String::new();
-            while let Some(chunk_res) = stream.next().await {
-                if cancel_flag.load(Ordering::SeqCst) {
-                    break;
-                }
-                let bytes = chunk_res.map_err(|e| e.to_string())?;
-                buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(pos) = buf.find('\n') {
-                    let line = buf[..pos].trim().to_string();
-                    buf.drain(..=pos);
-                    if let Some(payload) = line.strip_prefix("data:") {
-                        let data = payload.trim();
-                        if data.is_empty() || data == "[DONE]" {
+            if !stream_mode {
+                let v: Value = resp.json().await.map_err(|e| format!("Gemini JSON decode failed: {e}"))?;
+                if let Some(arr) = v["candidates"][0]["content"]["parts"].as_array() {
+                    for p in arr {
+                        if p["thought"].as_bool() == Some(true) {
                             continue;
                         }
-                        if let Ok(v) = serde_json::from_str::<Value>(data) {
-                            if let Some(arr) = v["candidates"][0]["content"]["parts"].as_array() {
-                                for p in arr {
-                                    if let Some(delta) = p["text"].as_str() {
-                                        full.push_str(delta);
-                                        on_chunk(delta);
+                        if let Some(t) = p["text"].as_str() {
+                            full.push_str(t);
+                        }
+                    }
+                }
+                if !full.is_empty() {
+                    on_chunk(&full);
+                }
+            } else {
+                let mut stream = resp.bytes_stream();
+                let mut buf = String::new();
+                while let Some(chunk_res) = stream.next().await {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let bytes = chunk_res.map_err(|e| e.to_string())?;
+                    buf.push_str(&String::from_utf8_lossy(&bytes));
+                    while let Some(pos) = buf.find('\n') {
+                        let line = buf[..pos].trim().to_string();
+                        buf.drain(..=pos);
+                        if let Some(payload) = line.strip_prefix("data:") {
+                            let data = payload.trim();
+                            if data.is_empty() || data == "[DONE]" {
+                                continue;
+                            }
+                            if let Ok(v) = serde_json::from_str::<Value>(data) {
+                                if let Some(arr) = v["candidates"][0]["content"]["parts"].as_array() {
+                                    for p in arr {
+                                        if p["thought"].as_bool() == Some(true) {
+                                            continue;
+                                        }
+                                        if let Some(delta) = p["text"].as_str() {
+                                            full.push_str(delta);
+                                            on_chunk(delta);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
-            if !buf.trim().is_empty() {
-                if let Some(payload) = buf.trim().strip_prefix("data:") {
-                    if let Ok(v) = serde_json::from_str::<Value>(payload.trim()) {
-                        if let Some(arr) = v["candidates"][0]["content"]["parts"].as_array() {
-                            for p in arr {
-                                if let Some(delta) = p["text"].as_str() {
-                                    full.push_str(delta);
-                                    on_chunk(delta);
+                if !buf.trim().is_empty() {
+                    if let Some(payload) = buf.trim().strip_prefix("data:") {
+                        if let Ok(v) = serde_json::from_str::<Value>(payload.trim()) {
+                            if let Some(arr) = v["candidates"][0]["content"]["parts"].as_array() {
+                                for p in arr {
+                                    if p["thought"].as_bool() == Some(true) {
+                                        continue;
+                                    }
+                                    if let Some(delta) = p["text"].as_str() {
+                                        full.push_str(delta);
+                                        on_chunk(delta);
+                                    }
                                 }
                             }
                         }

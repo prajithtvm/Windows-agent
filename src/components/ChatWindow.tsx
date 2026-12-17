@@ -24,6 +24,7 @@ import type {
   ChatMessage,
   ComputerUseStepEvent,
   Conversation,
+  PendingConfirmationEvent,
   QuickAction,
 } from "../types/skydesk";
 import {
@@ -97,6 +98,65 @@ function inferExpression(text: string, mode: string): AvatarExpression {
   return "neutral";
 }
 
+export function parseConfirmationReply(raw: string): boolean | null {
+  const cleaned = raw
+    .trim()
+    .replace(/[.!?,;:]+$/, "")
+    .trim()
+    .toLowerCase();
+  if (!cleaned) return null;
+  const approve = new Set([
+    "yes",
+    "y",
+    "yeah",
+    "yep",
+    "yup",
+    "ok",
+    "okay",
+    "sure",
+    "confirm",
+    "confirmed",
+    "approve",
+    "approved",
+    "proceed",
+    "go ahead",
+    "do it",
+    "yes please",
+    "yes do it",
+    "yes confirm",
+    "rename it",
+    "delete it",
+    "confirm rename",
+    "confirm delete",
+  ]);
+  if (approve.has(cleaned)) return true;
+
+  const decline = new Set([
+    "no",
+    "n",
+    "nope",
+    "nah",
+    "cancel",
+    "stop",
+    "deny",
+    "denied",
+    "decline",
+    "declined",
+    "reject",
+    "abort",
+    "don't",
+    "dont",
+    "do not",
+    "no thanks",
+    "no cancel",
+    "never mind",
+    "nevermind",
+  ]);
+  if (decline.has(cleaned)) return false;
+
+  return null;
+}
+
 export const ChatWindow: React.FC<ChatWindowProps> = ({ settings }) => {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConvId, setActiveConvId] = useState<string>("");
@@ -122,6 +182,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ settings }) => {
   const [isListening, setIsListening] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [speakResponses, setSpeakResponses] = useState(true);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmationEvent | null>(null);
 
   // Custom Quick Action creator state
   const [newQaName, setNewQaName] = useState("");
@@ -132,6 +193,16 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ settings }) => {
   const shouldStreamSpeakRef = useRef(false);
   const activeConvIdRef = useRef(activeConvId);
   activeConvIdRef.current = activeConvId;
+  const pendingConfirmRef = useRef<PendingConfirmationEvent | null>(null);
+  pendingConfirmRef.current = pendingConfirm;
+  const isListeningRef = useRef(isListening);
+  isListeningRef.current = isListening;
+  const speakResponsesRef = useRef(speakResponses);
+  speakResponsesRef.current = speakResponses;
+  const voiceSettingsRef = useRef(settings.voice);
+  voiceSettingsRef.current = settings.voice;
+  const lastPromptModeRef = useRef<"chat" | "voice" | "screen" | "automation">("chat");
+  const lastEscTimeRef = useRef(0);
   const captureToggleRef = useRef<() => void>(() => {});
   const newConvRef = useRef<() => void>(() => {});
   const toggleVoiceRef = useRef<() => void>(() => {});
@@ -199,7 +270,77 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ settings }) => {
       }
     ) => {
       const prompt = rawText.trim();
-      if (!prompt || isGenerating) return;
+      if (!prompt) return;
+
+      // Allow answering a pending Delete/Rename/Sensitive confirmation via Chat or Voice even while task is paused waiting!
+      const activeConfirm = pendingConfirmRef.current;
+      if (activeConfirm) {
+        setInput("");
+        const convId = activeConvIdRef.current || activeConvId;
+        const replyMode = opts?.mode ?? "chat";
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `confirm-user-${Date.now()}`,
+            conversationId: convId,
+            role: "user",
+            content: prompt,
+            timestamp: new Date().toISOString(),
+            sourceMode: replyMode,
+            executionTier: null,
+            tokensUsed: 0,
+            hasScreenshot: false,
+          },
+        ]);
+
+        const decision = parseConfirmationReply(prompt);
+        if (decision !== null) {
+          setPendingConfirm(null);
+          await skydeskApi.resolveConfirmation(activeConfirm.taskId, decision);
+          return;
+        }
+
+        const retryMsg =
+          "Pending confirmation: reply 'Yes' to approve or 'No' to cancel (or click Approve / Cancel).";
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `confirm-retry-${Date.now()}`,
+            conversationId: convId,
+            role: "assistant",
+            content: retryMsg,
+            timestamp: new Date().toISOString(),
+            sourceMode: replyMode,
+            executionTier: "level1_local",
+            tokensUsed: 0,
+            hasScreenshot: false,
+          },
+        ]);
+        if (opts?.speakReply || speakResponses || replyMode === "voice") {
+          voiceEngine.speak(retryMsg, settings.voice, {
+            onStart: () => {
+              setIsSpeaking(true);
+              skydeskApi.setAvatarState("speaking");
+            },
+            onAmplitude: (amp, spread = 0.5) => {
+              if (isTauriRuntime()) emit("skydesk://voice-amplitude", { amp, spread });
+            },
+            onEnd: () => {
+              setIsSpeaking(false);
+              if (isTauriRuntime()) {
+                emit("skydesk://voice-amplitude", { amp: 0, spread: 0.5 });
+                skydeskApi.setAvatarState("idle");
+              }
+              if (replyMode === "voice" && pendingConfirmRef.current && !isListeningRef.current) {
+                toggleVoiceRef.current();
+              }
+            },
+          });
+        }
+        return;
+      }
+
+      if (isGenerating) return;
 
       let convId = activeConvId;
       if (!convId && isTauriRuntime()) {
@@ -212,6 +353,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ settings }) => {
       const useControl = opts?.forceControl ?? computerControlMode;
       const mode =
         opts?.mode ?? (useControl ? "automation" : useScreen ? "screen" : "chat");
+      lastPromptModeRef.current = mode;
 
       setErrorBanner(null);
       setIsGenerating(true);
@@ -349,6 +491,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ settings }) => {
     let unNav = () => {};
     let unStep = () => {};
     let unVoice = () => {};
+    let unConfirmReq = () => {};
+    let unConfirmClear = () => {};
+
+    if (isTauriRuntime()) {
+      skydeskApi.getPendingConfirmation().then((p) => {
+        if (!cancelled && p) setPendingConfirm(p);
+      }).catch(() => {});
+    }
 
     subscribeEvent<{ conversationId: string; delta: string }>(
       "skydesk://chat-stream",
@@ -400,20 +550,83 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ settings }) => {
       else unVoice = fn;
     });
 
+    subscribeEvent<PendingConfirmationEvent>(
+      "skydesk://confirmation-requested",
+      (ev) => {
+        setPendingConfirm(ev);
+        const promptMode = lastPromptModeRef.current;
+        if (speakResponsesRef.current || promptMode === "voice") {
+          const spokenPrompt = `${ev.summary} Say yes to approve, or no to cancel.`;
+          voiceEngine.speak(spokenPrompt, voiceSettingsRef.current, {
+            onStart: () => {
+              setIsSpeaking(true);
+              skydeskApi.setAvatarState("speaking");
+            },
+            onAmplitude: (amp, spread = 0.5) => {
+              if (isTauriRuntime()) emit("skydesk://voice-amplitude", { amp, spread });
+            },
+            onEnd: () => {
+              setIsSpeaking(false);
+              if (isTauriRuntime()) {
+                emit("skydesk://voice-amplitude", { amp: 0, spread: 0.5 });
+                skydeskApi.setAvatarState("idle");
+              }
+              if (
+                lastPromptModeRef.current === "voice" &&
+                pendingConfirmRef.current &&
+                !isListeningRef.current
+              ) {
+                toggleVoiceRef.current();
+              }
+            },
+          });
+        }
+      }
+    ).then((fn) => {
+      if (cancelled) fn();
+      else unConfirmReq = fn;
+    });
+
+    subscribeEvent<{ taskId: string; approved: boolean }>(
+      "skydesk://confirmation-cleared",
+      () => {
+        setPendingConfirm(null);
+      }
+    ).then((fn) => {
+      if (cancelled) fn();
+      else unConfirmClear = fn;
+    });
+
     const onReveal = () => {
       requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        const now = Date.now();
+        if (now - lastEscTimeRef.current < 450) {
+          lastEscTimeRef.current = 0;
+          if (isTauriRuntime()) skydeskApi.triggerEmergencyStop().catch(() => {});
+          setPendingConfirm(null);
+        } else {
+          lastEscTimeRef.current = now;
+        }
+      }
+    };
     window.addEventListener("focus", onReveal);
+    window.addEventListener("keydown", onKeyDown);
     document.addEventListener("visibilitychange", onReveal);
 
     return () => {
       cancelled = true;
       window.removeEventListener("focus", onReveal);
+      window.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("visibilitychange", onReveal);
       unStream();
       unNav();
       unStep();
       unVoice();
+      unConfirmReq();
+      unConfirmClear();
     };
   }, []);
 
@@ -461,9 +674,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ settings }) => {
     });
   };
 
-  const pendingConfirmation = [...computerSteps]
-    .reverse()
-    .find((s) => s.requiresConfirmation);
+  const pendingConfirmation = pendingConfirm
+    ? {
+        taskId: pendingConfirm.taskId,
+        confirmationReason: pendingConfirm.summary,
+        summary: pendingConfirm.summary,
+        detail: pendingConfirm.detail,
+      }
+    : [...computerSteps].reverse().find((s) => s.requiresConfirmation);
 
   return (
     <div className="flex h-full flex-col bg-[var(--bg-window)] text-[var(--text-primary)]">
@@ -476,7 +694,13 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ settings }) => {
           <div>
             <h1 className="text-sm font-semibold leading-tight">SKYDESK</h1>
             <p className="text-[11px] text-[var(--text-secondary)]">
-              {computerControlMode ? "Computer Control Active" : "Desktop Companion"}
+              {settings.control.dryRunMode
+                ? "Dry-Run Simulation Mode"
+                : computerControlMode
+                  ? settings.control.privateCaptureMode
+                    ? "Control Active · Private Mode"
+                    : "Computer Control Active"
+                  : "Desktop Companion"}
             </p>
           </div>
         </div>
@@ -753,25 +977,35 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ settings }) => {
                     <p className="mt-0.5 text-[11px]">
                       {pendingConfirmation.confirmationReason || pendingConfirmation.summary}
                     </p>
-                    <div className="mt-2 flex gap-2">
+                    {pendingConfirmation.detail && (
+                      <p className="mt-1 whitespace-pre-wrap text-[10px] text-[var(--text-secondary)]">
+                        {pendingConfirmation.detail}
+                      </p>
+                    )}
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        onClick={() =>
-                          skydeskApi.resolveConfirmation(pendingConfirmation.taskId, true)
-                        }
+                        onClick={() => {
+                          setPendingConfirm(null);
+                          skydeskApi.resolveConfirmation(pendingConfirmation.taskId, true);
+                        }}
                         className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white"
                       >
-                        Approve Step
+                        Approve Step (Yes)
                       </button>
                       <button
                         type="button"
-                        onClick={() =>
-                          skydeskApi.resolveConfirmation(pendingConfirmation.taskId, false)
-                        }
+                        onClick={() => {
+                          setPendingConfirm(null);
+                          skydeskApi.resolveConfirmation(pendingConfirmation.taskId, false);
+                        }}
                         className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11px]"
                       >
-                        Cancel
+                        Cancel (No)
                       </button>
+                      <span className="text-[10px] text-[var(--text-secondary)]">
+                        or reply “Yes” / “No” by chat or voice
+                      </span>
                     </div>
                   </div>
                 )}
@@ -942,16 +1176,42 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ settings }) => {
               }
             }}
             placeholder={
-              isListening
-                ? "Listening..."
-                : computerControlMode
-                  ? "Give a Windows control instruction..."
-                  : "Message SKYDESK..."
+              pendingConfirm
+                ? "Reply 'Yes' to approve or 'No' to cancel..."
+                : isListening
+                  ? "Listening..."
+                  : computerControlMode
+                    ? "Give a Windows control instruction..."
+                    : "Message SKYDESK..."
             }
             className="max-h-28 min-h-[36px] flex-1 resize-none rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-window)] px-3 py-2 text-xs"
           />
 
-          {isGenerating ? (
+          {pendingConfirm ? (
+            <>
+              <button
+                type="submit"
+                disabled={!input.trim()}
+                aria-label="Send confirmation reply"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-600 text-white disabled:opacity-45"
+              >
+                <Send className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingConfirm(null);
+                  skydeskApi.stopGeneration().catch(() => {});
+                  setIsGenerating(false);
+                  setStreamingText("");
+                }}
+                aria-label="Stop generation"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-600 text-white"
+              >
+                <Square className="h-3.5 w-3.5" />
+              </button>
+            </>
+          ) : isGenerating ? (
             <button
               type="button"
               onClick={() => {

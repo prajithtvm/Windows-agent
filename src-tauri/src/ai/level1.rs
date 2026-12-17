@@ -36,6 +36,10 @@ pub enum LocalCommand {
         location: Option<String>,
         new_name: String,
     },
+    DeletePath {
+        target: String,
+        location: Option<String>,
+    },
     CreateFolder {
         name: String,
         location: Option<String>,
@@ -221,8 +225,79 @@ fn looks_like_local_file_or_folder(target: &str) -> bool {
     known_file_exts.iter().any(|ext| lower.ends_with(ext))
 }
 
+/// Normalizes common keyboard typos and casual chat shorthand for reliable intent detection
+/// without modifying the user's original message text shown in history.
+pub fn normalize_for_intent(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|tok| {
+            let prefix_len = tok
+                .bytes()
+                .take_while(|b| !b.is_ascii_alphanumeric())
+                .count();
+            let suffix_start = tok
+                .char_indices()
+                .rev()
+                .take_while(|(_, c)| !c.is_ascii_alphanumeric())
+                .last()
+                .map(|(i, _)| i)
+                .unwrap_or(tok.len());
+            if prefix_len >= suffix_start {
+                return tok.to_string();
+            }
+            let prefix = &tok[..prefix_len];
+            let core = &tok[prefix_len..suffix_start];
+            let suffix = &tok[suffix_start..];
+            let repl = match core.to_lowercase().as_str() {
+                "wat" | "wht" | "waht" => "what",
+                "hw" => "how",
+                "opne" | "opene" | "opn" | "oepn" => "open",
+                "slct" | "selet" | "slect" | "selct" => "select",
+                "fldr" | "floder" | "foldr" => "folder",
+                "dsktp" | "desktp" | "dekstop" | "deskotp" => "desktop",
+                "notpad" | "notepd" | "notepadd" => "notepad",
+                "chrom" | "chorme" | "crome" => "chrome",
+                "firfox" | "firefx" => "firefox",
+                "srch" | "serch" | "seach" => "search",
+                "dlt" | "delte" | "delet" => "delete",
+                "rnm" | "renme" | "remane" => "rename",
+                "pls" | "plz" => "please",
+                "typ" | "tpe" => "type",
+                "typd" | "typeed" => "typed",
+                "scren" | "scrn" | "screnn" => "screen",
+                "windw" | "wndw" | "widnow" => "window",
+                "expln" | "explan" => "explain",
+                "sumarize" | "summrize" => "summarize",
+                _ => return tok.to_string(),
+            };
+            format!("{prefix}{repl}{suffix}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Pure, side-effect-free parser for Level-1 deterministic local commands.
 pub fn parse_local_command(prompt: &str) -> Option<LocalCommand> {
+    if let Some(cmd) = parse_local_command_raw(prompt) {
+        return Some(cmd);
+    }
+    let normalized = normalize_for_intent(prompt);
+    if normalized != prompt.trim() {
+        // Never rewrite literal typed dictation payloads with typo correction
+        let low = normalized.to_lowercase();
+        if !low.starts_with("type ")
+            && !low.starts_with("write ")
+            && !low.starts_with("enter text ")
+            && !low.starts_with("dictate ")
+            && !low.contains(" and type ")
+            && !low.contains(" and enter ")
+        {
+            return parse_local_command_raw(&normalized);
+        }
+    }
+    None
+}
+
+fn parse_local_command_raw(prompt: &str) -> Option<LocalCommand> {
     let stripped = strip_polite_prefix(prompt);
     let trimmed_raw = stripped.trim();
     if trimmed_raw.is_empty() {
@@ -238,6 +313,7 @@ pub fn parse_local_command(prompt: &str) -> Option<LocalCommand> {
     // Never hijack visual selection, cursor hover, or contextual pronoun follow-ups ("select it", "second folder", "first result")
     if lower != "select all"
         && (lower.starts_with("select ")
+            || lower.contains(" select ")
             || lower.contains(" and select")
             || lower.starts_with("click ")
             || lower.starts_with("double click")
@@ -274,10 +350,16 @@ pub fn parse_local_command(prompt: &str) -> Option<LocalCommand> {
         return None;
     }
 
-    // Rename/open commands containing contextual pronouns ("this folder", "it", "that") -> delegate to context-aware Operator
+    // Rename/delete/open commands containing contextual pronouns ("this folder", "it", "that") -> delegate to context-aware Operator
     if lower.starts_with("rename this ")
         || lower.starts_with("rename it ")
         || lower.starts_with("rename that ")
+        || lower.starts_with("delete this ")
+        || lower.starts_with("delete it")
+        || lower.starts_with("delete that")
+        || lower.starts_with("remove this ")
+        || lower.starts_with("remove it")
+        || lower.starts_with("remove that")
         || lower == "open it"
         || lower == "open that"
     {
@@ -358,6 +440,35 @@ pub fn parse_local_command(prompt: &str) -> Option<LocalCommand> {
                     location,
                     new_name,
                 });
+            }
+        }
+    }
+
+    // 2b-del. Delete / trash file or folder: "delete messi.jpg [in desktop]", "remove folder Test from desktop", "move foo to trash"
+    if !lower.contains("conversation") && !lower.contains("history") && !lower.contains("message") {
+        if let Ok(trash_re) = Regex::new(
+            r"(?i)^(?:move|send)\s+(?:the\s+)?(?:(?:file|folder|directory)\s+)?(.+?)(?:\s+(?:file|folder|directory))?(?:\s+(?:from|in|on|inside)\s+(?:the\s+)?(home(?:\s+folder|\s+directory)?|desktop|documents|my\s+documents|downloads|pictures|photos|music|videos|[a-z]:?\\?|[a-z]\s+drive))?\s+to\s+(?:the\s+)?(?:trash|recycle\s+bin)$",
+        ) {
+            if let Some(caps) = trash_re.captures(trimmed) {
+                let target = unquote_text(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                let location = caps.get(2).map(|m| m.as_str().trim().to_string());
+                if !target.is_empty() {
+                    return Some(LocalCommand::DeletePath { target, location });
+                }
+            }
+        }
+        if let Ok(del_re) = Regex::new(
+            r"(?i)^(?:delete|remove|erase|trash)\s+(?:the\s+)?(?:(?:file|folder|directory)\s+)?(.+?)(?:\s+(?:file|folder|directory))?(?:\s+(?:from|in|on|inside)\s+(?:the\s+)?(home(?:\s+folder|\s+directory)?|desktop|documents|my\s+documents|downloads|pictures|photos|music|videos|[a-z]:?\\?|[a-z]\s+drive))?$",
+        ) {
+            if let Some(caps) = del_re.captures(trimmed) {
+                let target = unquote_text(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                let location = caps.get(2).map(|m| m.as_str().trim().to_string());
+                if !target.is_empty()
+                    && !target.to_lowercase().contains(" and ")
+                    && !matches!(target.to_lowercase().as_str(), "this" | "that" | "it")
+                {
+                    return Some(LocalCommand::DeletePath { target, location });
+                }
             }
         }
     }
@@ -444,13 +555,18 @@ pub fn parse_local_command(prompt: &str) -> Option<LocalCommand> {
         }
     }
 
-    // 6b. "Open Google and search for <query>" / "Search for <query>" / "Open Chrome and search for <query>"
+    // 6b. "Open Google(.com) and search [for] <query> [in it]" / "Search [for] <query>" / "Open Chrome and search for <query>"
     if let Ok(search_re) = Regex::new(
-        r"(?i)^(?:(?:open|launch|use)\s+(?:the\s+)?(?:(google\s+chrome|chrome|firefox|microsoft\s+edge|edge|msedge)|google|browser)\s+(?:and\s+)?)?(?:search(?:\s+google)?\s+for|google\s+search|look\s+up)\s+(.+)$",
+        r"(?i)^(?:(?:open|launch|use|go\s+to|visit)\s+(?:the\s+)?(?:(google\s+chrome|chrome|firefox|microsoft\s+edge|edge|msedge)|google(?:\.com)?|browser)\s+(?:and\s+)?)?(?:search(?:\s+(?:google(?:\.com)?|in\s+it|it))?\s+(?:for\s+)?|google\s+search\s+(?:for\s+)?|look\s+up\s+)(.+?)(?:\s+in\s+it)?$",
     ) {
         if let Some(caps) = search_re.captures(trimmed) {
             let browser = caps.get(1).map(|m| m.as_str().trim().to_string());
-            let query = unquote_text(caps.get(2).map(|m| m.as_str()).unwrap_or(""));
+            let raw_query = caps.get(2).map(|m| m.as_str()).unwrap_or("").trim();
+            let stripped_it = raw_query
+                .strip_suffix(" in it")
+                .or_else(|| raw_query.strip_suffix(" in IT"))
+                .unwrap_or(raw_query);
+            let query = unquote_text(stripped_it);
             if !query.is_empty()
                 && !query.to_lowercase().contains(" and open ")
                 && !query.to_lowercase().contains(" and click ")
@@ -829,7 +945,119 @@ pub fn is_local_command(prompt: &str) -> bool {
     parse_local_command(prompt).is_some()
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingLocalConfirmation {
+    pub action_kind: String,
+    pub prompt_text: String,
+    pub detail: String,
+}
+
+/// Validates destructive/mutating local commands (ALL Rename & Delete) BEFORE requesting confirmation,
+/// blocking OS system/protected paths up front and returning human-readable confirmation details.
+pub fn inspect_local_confirmation(
+    cmd: &LocalCommand,
+) -> Result<Option<PendingLocalConfirmation>, String> {
+    match cmd {
+        LocalCommand::RenamePath {
+            target,
+            location,
+            new_name,
+        } => {
+            let (old_path, new_path) =
+                system::preview_rename_user_path(target, new_name, location.as_deref())?;
+            let old_name = old_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(target);
+            let next_name = new_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(new_name);
+            Ok(Some(PendingLocalConfirmation {
+                action_kind: "rename".into(),
+                prompt_text: format!("Confirm rename of '{old_name}' to '{next_name}'?"),
+                detail: format!(
+                    "Current path: {}\nNew path: {}\nReply 'Yes' in chat or voice, or click Approve.",
+                    old_path.display(),
+                    new_path.display()
+                ),
+            }))
+        }
+        LocalCommand::DeletePath { target, location } => {
+            let target_path = system::preview_delete_user_path(target, location.as_deref())?;
+            let kind = if target_path.is_dir() { "folder" } else { "file" };
+            let name = target_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(target);
+            Ok(Some(PendingLocalConfirmation {
+                action_kind: "delete".into(),
+                prompt_text: format!("Confirm moving {kind} '{name}' to Trash?"),
+                detail: format!(
+                    "Target path: {}\nAction: Move {kind} to system Trash / Recycle Bin.\nReply 'Yes' in chat or voice, or click Approve.",
+                    target_path.display()
+                ),
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Returns a Dry-Run simulation description if Dry-Run mode is enabled for a mutating command.
+pub fn describe_dry_run_command(cmd: &LocalCommand) -> Option<String> {
+    match cmd {
+        LocalCommand::DictateInEditor { app, text, new_tab } => Some(format!(
+            "[Dry-Run] Would focus '{app}'{} and type {} character(s) (no OS changes made).",
+            if *new_tab { " and open a new tab" } else { "" },
+            text.len()
+        )),
+        LocalCommand::TypeText { text } => Some(format!(
+            "[Dry-Run] Would type {} character(s) into active window (no OS changes made).",
+            text.len()
+        )),
+        LocalCommand::OpenPath { target, location } => Some(format!(
+            "[Dry-Run] Would open '{}'{} (no OS changes made).",
+            target,
+            location.as_ref().map(|l| format!(" from {l}")).unwrap_or_default()
+        )),
+        LocalCommand::RenamePath {
+            target,
+            location,
+            new_name,
+        } => Some(format!(
+            "[Dry-Run] Would prompt confirmation and rename '{}'{} to '{}' (no OS changes made).",
+            target,
+            location.as_ref().map(|l| format!(" in {l}")).unwrap_or_default(),
+            new_name
+        )),
+        LocalCommand::DeletePath { target, location } => Some(format!(
+            "[Dry-Run] Would prompt confirmation and move '{}'{} to Trash (no OS changes made).",
+            target,
+            location.as_ref().map(|l| format!(" in {l}")).unwrap_or_default()
+        )),
+        LocalCommand::CreateFolder { name, location } => Some(format!(
+            "[Dry-Run] Would create folder '{}'{} (no OS changes made).",
+            name,
+            location.as_ref().map(|l| format!(" in {l}")).unwrap_or_default()
+        )),
+        LocalCommand::OpenApp { app } => Some(format!(
+            "[Dry-Run] Would open/focus application '{app}' (no OS changes made)."
+        )),
+        LocalCommand::CloseApp { app } => Some(format!(
+            "[Dry-Run] Would close application '{app}' (no OS changes made)."
+        )),
+        LocalCommand::CloseWindow { target } => Some(format!(
+            "[Dry-Run] Would close window '{target}' (no OS changes made)."
+        )),
+        LocalCommand::SendShortcut { combo } => Some(format!(
+            "[Dry-Run] Would send shortcut '{combo}' (no OS changes made)."
+        )),
+        _ => None,
+    }
+}
+
 /// Executes a parsed Level-1 local command without calling any local or cloud LLM.
+/// Note: Rename/Delete require explicit user confirmation and are refused if called unconfirmed.
 pub fn try_execute_local(
     prompt: &str,
     settings: &AppSettings,
@@ -839,6 +1067,7 @@ pub fn try_execute_local(
 }
 
 /// Context-aware variant that reuses the last active browser and last active folder/drive.
+/// Unconfirmed Rename/Delete commands are refused here so every execution passes ConfirmationHub.
 pub fn try_execute_local_with_context(
     prompt: &str,
     settings: &AppSettings,
@@ -847,6 +1076,14 @@ pub fn try_execute_local_with_context(
     preferred_location: Option<&str>,
 ) -> Option<Result<Level1Result, String>> {
     let cmd = parse_local_command(prompt)?;
+    if matches!(
+        cmd,
+        LocalCommand::RenamePath { .. } | LocalCommand::DeletePath { .. }
+    ) {
+        return Some(Err(
+            "Delete and rename actions require explicit user confirmation before execution.".into(),
+        ));
+    }
     Some(execute_local_command(
         cmd,
         settings,
@@ -854,6 +1091,17 @@ pub fn try_execute_local_with_context(
         preferred_browser,
         preferred_location,
     ))
+}
+
+/// Executes an already-confirmed parsed Level-1 command.
+pub fn execute_confirmed_local_command(
+    cmd: LocalCommand,
+    settings: &AppSettings,
+    guard: &SafetyGuard,
+    preferred_browser: Option<&str>,
+    preferred_location: Option<&str>,
+) -> Result<Level1Result, String> {
+    execute_local_command(cmd, settings, guard, preferred_browser, preferred_location)
 }
 
 fn execute_local_command(
@@ -908,6 +1156,14 @@ fn execute_local_command(
             guard.validate_safe_user_path(&target)?;
             guard.validate_safe_user_path(&new_name)?;
             let reply = system::rename_user_path(&target, &new_name, location.as_deref())?;
+            Ok(Level1Result {
+                reply,
+                ui_signal: None,
+            })
+        }
+        LocalCommand::DeletePath { target, location } => {
+            guard.validate_safe_user_path(&target)?;
+            let reply = system::delete_user_path(&target, location.as_deref())?;
             Ok(Level1Result {
                 reply,
                 ui_signal: None,
@@ -1278,6 +1534,20 @@ mod tests {
             })
         );
         assert_eq!(
+            parse_local_command("delete messi.jpg from desktop"),
+            Some(LocalCommand::DeletePath {
+                target: "messi.jpg".into(),
+                location: Some("desktop".into()),
+            })
+        );
+        assert_eq!(
+            parse_local_command("move Test folder in desktop to trash"),
+            Some(LocalCommand::DeletePath {
+                target: "Test".into(),
+                location: Some("desktop".into()),
+            })
+        );
+        assert_eq!(
             parse_local_command("close messi.jpg"),
             Some(LocalCommand::CloseWindow {
                 target: "messi.jpg".into(),
@@ -1357,6 +1627,62 @@ mod tests {
         assert!(parse_local_command("Open Chrome, search for Three.js tutorials and open the first result.").is_none());
         assert!(parse_local_command("open a new tab in notepad and draft/enter a sample leave application request due to ill.").is_none());
         assert!(parse_local_command("Open Chrome, search for React docs and summarize it").is_none());
+    }
+
+    #[test]
+    fn blocks_unconfirmed_delete_and_rename_in_direct_level1() {
+        let guard = SafetyGuard::new();
+        let settings = AppSettings::default();
+        let res_rename = try_execute_local("rename messi.jpg to goat.jpg", &settings, &guard);
+        assert!(matches!(res_rename, Some(Err(_))));
+        let res_del = try_execute_local("delete messi.jpg", &settings, &guard);
+        assert!(matches!(res_del, Some(Err(_))));
+    }
+
+    #[test]
+    fn validates_rename_and_delete_before_confirmation() {
+        let temp_base = std::env::temp_dir().join(format!("skydesk_l1_confirm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_base);
+        std::fs::create_dir_all(&temp_base).unwrap();
+        let sample = temp_base.join("old_doc.txt");
+        std::fs::write(&sample, b"hello").unwrap();
+
+        let loc = temp_base.to_string_lossy().to_string();
+        let rename_cmd = LocalCommand::RenamePath {
+            target: "old_doc.txt".into(),
+            location: Some(loc.clone()),
+            new_name: "new_doc.txt".into(),
+        };
+        let preview_ren = inspect_local_confirmation(&rename_cmd).unwrap().unwrap();
+        assert_eq!(preview_ren.action_kind, "rename");
+        assert!(preview_ren.prompt_text.contains("old_doc.txt"));
+
+        let del_cmd = LocalCommand::DeletePath {
+            target: "old_doc.txt".into(),
+            location: Some(loc),
+        };
+        let preview_del = inspect_local_confirmation(&del_cmd).unwrap().unwrap();
+        assert_eq!(preview_del.action_kind, "delete");
+        assert!(preview_del.prompt_text.contains("old_doc.txt"));
+
+        let sys_del = LocalCommand::DeletePath {
+            target: "/etc/passwd".into(),
+            location: None,
+        };
+        assert!(inspect_local_confirmation(&sys_del).is_err());
+
+        let _ = std::fs::remove_dir_all(&temp_base);
+    }
+
+    #[test]
+    fn normalizes_typos_and_routes_select_to_visual_operator() {
+        assert_eq!(
+            normalize_for_intent("can u pls slct test fldr on dsktp"),
+            "can u please select test folder on desktop"
+        );
+        assert_eq!(normalize_for_intent("wat is typd in notpad"), "what is typed in notepad");
+        assert!(parse_local_command("opne chrome").is_some());
+        assert!(parse_local_command("slct Test fldr on dsktp").is_none());
     }
 
     #[test]

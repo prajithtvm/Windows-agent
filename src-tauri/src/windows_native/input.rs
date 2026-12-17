@@ -74,7 +74,7 @@ mod win_impl {
 
     pub fn click(x: i32, y: i32, button: MouseButton, double: bool) -> Result<(), String> {
         move_mouse(x, y)?;
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(45));
         let (down, up) = match button {
             MouseButton::Left => (MOUSEEVENTF_LEFTDOWN.0, MOUSEEVENTF_LEFTUP.0),
             MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN.0, MOUSEEVENTF_RIGHTUP.0),
@@ -83,12 +83,13 @@ mod win_impl {
         let clicks = if double { 2 } else { 1 };
         for i in 0..clicks {
             send_mouse(down, 0, 0, 0)?;
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(45));
             send_mouse(up, 0, 0, 0)?;
             if i + 1 < clicks {
-                thread::sleep(Duration::from_millis(60));
+                thread::sleep(Duration::from_millis(75));
             }
         }
+        thread::sleep(Duration::from_millis(35));
         Ok(())
     }
 
@@ -271,6 +272,34 @@ mod win_impl {
             }
         }
     }
+
+    pub fn release_all_modifiers() {
+        let inputs: Vec<INPUT> = [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN]
+            .into_iter()
+            .map(|vk| {
+                let ext = if vk == VK_LWIN || vk == VK_MENU {
+                    KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+                } else {
+                    KEYEVENTF_KEYUP
+                };
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: 0,
+                            dwFlags: ext,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                }
+            })
+            .collect();
+        unsafe {
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
 }
 
 #[cfg(all(not(windows), target_os = "linux"))]
@@ -420,19 +449,20 @@ mod win_impl {
             let screen = XDefaultScreen(disp.0);
             XTestFakeMotionEvent(disp.0, screen, x, y, 0);
             XFlush(disp.0);
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(45));
             let clicks = if double { 2 } else { 1 };
             for i in 0..clicks {
                 XTestFakeButtonEvent(disp.0, btn, 1, 0);
                 XFlush(disp.0);
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(45));
                 XTestFakeButtonEvent(disp.0, btn, 0, 0);
                 XFlush(disp.0);
                 if i + 1 < clicks {
-                    thread::sleep(Duration::from_millis(60));
+                    thread::sleep(Duration::from_millis(75));
                 }
             }
         }
+        thread::sleep(Duration::from_millis(35));
         Ok(())
     }
 
@@ -609,6 +639,29 @@ mod win_impl {
             }
         }
     }
+
+    pub fn release_all_modifiers() {
+        let Ok(disp) = XDisplay::open() else {
+            return;
+        };
+        let keys = [
+            "Control_L",
+            "Control_R",
+            "Shift_L",
+            "Shift_R",
+            "Alt_L",
+            "Alt_R",
+            "Super_L",
+        ];
+        unsafe {
+            for k in keys {
+                if let Some(code) = keycode_for_name(disp.0, k) {
+                    XTestFakeKeyEvent(disp.0, code, 0, 0);
+                }
+            }
+            XFlush(disp.0);
+        }
+    }
 }
 
 #[cfg(all(not(windows), not(target_os = "linux")))]
@@ -642,6 +695,8 @@ mod win_impl {
     pub fn get_cursor_position() -> Option<(i32, i32)> {
         None
     }
+
+    pub fn release_all_modifiers() {}
 }
 
 pub fn move_mouse(x: i32, y: i32) -> Result<(), String> {
@@ -672,6 +727,10 @@ pub fn get_cursor_position() -> Option<(i32, i32)> {
     win_impl::get_cursor_position()
 }
 
+pub fn release_all_modifiers() {
+    win_impl::release_all_modifiers();
+}
+
 pub fn ease_out_cubic(t: f64) -> f64 {
     let clamped = t.clamp(0.0, 1.0);
     1.0 - (1.0 - clamped).powi(3)
@@ -685,7 +744,7 @@ pub fn interpolate_point(start: (i32, i32), end: (i32, i32), progress: f64) -> (
 }
 
 /// Smoothly glides the OS mouse cursor to `(target_x, target_y)` on both Windows (`SendInput`)
-/// and Linux (`XTest`), checking `SafetyGuard` and yielding if the user physically moves the mouse.
+/// and Linux (`XTest`), always reaching the exact target pixel cleanly while honoring `SafetyGuard`.
 pub fn smooth_move_mouse(
     target_x: i32,
     target_y: i32,
@@ -701,24 +760,16 @@ pub fn smooth_move_mouse(
         return move_mouse(target_x, target_y);
     }
 
-    let steps: usize = 10;
-    let step_delay = std::time::Duration::from_millis(8);
-    let mut expected = start;
+    let steps: usize = 12;
+    let step_delay = std::time::Duration::from_millis(9);
 
     for i in 1..=steps {
         guard.check_not_stopped()?;
-        if let Some((cur_x, cur_y)) = get_cursor_position() {
-            let drift =
-                (((cur_x - expected.0).pow(2) + (cur_y - expected.1).pow(2)) as f64).sqrt();
-            if i > 2 && drift > 65.0 {
-                return Err("Paused cursor control because user moved the physical mouse.".into());
-            }
-        }
         let next = interpolate_point(start, (target_x, target_y), i as f64 / steps as f64);
         move_mouse(next.0, next.1)?;
-        expected = next;
         std::thread::sleep(step_delay);
     }
+    move_mouse(target_x, target_y)?;
     Ok(())
 }
 
@@ -730,7 +781,7 @@ pub fn smooth_click(
     guard: &crate::security::permissions::SafetyGuard,
 ) -> Result<(), String> {
     smooth_move_mouse(x, y, guard)?;
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::thread::sleep(std::time::Duration::from_millis(40));
     click(x, y, button, double)
 }
 

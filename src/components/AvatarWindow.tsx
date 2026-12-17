@@ -6,6 +6,7 @@ import type {
   AppSettings,
   AvatarExpression,
   AvatarInteractionState,
+  PendingConfirmationEvent,
   PrivacyStatus,
 } from "../types/skydesk";
 import { isTauriRuntime, skydeskApi, subscribeEvent } from "../services/tauriBridge";
@@ -57,11 +58,13 @@ export const AvatarWindow: React.FC<AvatarWindowProps> = ({ settings }) => {
     assistantPaused: settings.assistantPaused,
   });
   const [avatarSize, setAvatarSize] = useState(settings.avatar.size || 200);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmationEvent | null>(null);
   const [fallbackMenuOpen, setFallbackMenuOpen] = useState(false);
   const [menuPos, setMenuPos] = useState({ x: 12, y: 12 });
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
   const bubbleTimerRef = useRef<number | null>(null);
   const exprTimerRef = useRef<number | null>(null);
+  const lastEscTimeRef = useRef(0);
   const menuPopoverRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -112,6 +115,8 @@ export const AvatarWindow: React.FC<AvatarWindowProps> = ({ settings }) => {
     let unlistenBubble = () => {};
     let unlistenAmp = () => {};
     let unlistenExpr = () => {};
+    let unlistenConfirmReq = () => {};
+    let unlistenConfirmClear = () => {};
 
     subscribeEvent<AvatarInteractionState>("skydesk://avatar-state", (s) => {
       setAvatarState(s);
@@ -165,21 +170,63 @@ export const AvatarWindow: React.FC<AvatarWindowProps> = ({ settings }) => {
       else unlistenAmp = fn;
     });
 
+    subscribeEvent<PendingConfirmationEvent>(
+      "skydesk://confirmation-requested",
+      (ev) => {
+        setPendingConfirm(ev);
+        setBubble(ev.summary);
+        setExpression("concerned");
+        if (bubbleTimerRef.current) clearTimeout(bubbleTimerRef.current);
+      }
+    ).then((fn) => {
+      if (cancelled) fn();
+      else unlistenConfirmReq = fn;
+    });
+
+    subscribeEvent<{ taskId: string; approved: boolean }>(
+      "skydesk://confirmation-cleared",
+      () => {
+        setPendingConfirm(null);
+      }
+    ).then((fn) => {
+      if (cancelled) fn();
+      else unlistenConfirmClear = fn;
+    });
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        const now = Date.now();
+        if (now - lastEscTimeRef.current < 450) {
+          lastEscTimeRef.current = 0;
+          if (isTauriRuntime()) skydeskApi.triggerEmergencyStop().catch(() => {});
+          setPendingConfirm(null);
+        } else {
+          lastEscTimeRef.current = now;
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+
     return () => {
       cancelled = true;
+      window.removeEventListener("keydown", onKeyDown);
       unlistenState();
       unlistenPrivacy();
       unlistenBubble();
       unlistenAmp();
       unlistenExpr();
+      unlistenConfirmReq();
+      unlistenConfirmClear();
     };
   }, []);
 
-  // Follow desktop mouse movement smoothly when idle
+  // Follow desktop mouse movement smoothly when idle (with visibility check & adaptive idle backoff for low CPU)
   useEffect(() => {
     if (
       settings.lightweightMode ||
       !settings.avatar.idleAnimation ||
+      !settings.showFloatingAvatar ||
+      settings.assistantPaused ||
       avatarState !== "idle"
     ) {
       setGaze({ x: 0, y: 0 });
@@ -197,31 +244,50 @@ export const AvatarWindow: React.FC<AvatarWindowProps> = ({ settings }) => {
 
     let active = true;
     let timerId: number | null = null;
+    let lastCursor: [number, number] | null = null;
+    let idleTicks = 0;
+
     if (isTauriRuntime()) {
       const win = getCurrentWebviewWindow();
       const poll = async () => {
         if (!active) return;
-        try {
-          const [cursor, pos, size] = await Promise.all([
-            skydeskApi.getCursorPosition(),
-            win.outerPosition(),
-            win.outerSize(),
-          ]);
-          if (cursor && active) {
-            const centerX = pos.x + size.width / 2;
-            const centerY = pos.y + size.height / 2;
-            const nx = Math.max(-1, Math.min(1, (cursor[0] - centerX) / 420));
-            const ny = Math.max(-1, Math.min(1, (cursor[1] - centerY) / 360));
-            setGaze({ x: nx, y: ny });
+        let nextDelay = 160;
+        if (!document.hidden) {
+          try {
+            const [cursor, pos, size] = await Promise.all([
+              skydeskApi.getCursorPosition(),
+              win.outerPosition(),
+              win.outerSize(),
+            ]);
+            if (cursor && active) {
+              if (
+                lastCursor &&
+                Math.abs(lastCursor[0] - cursor[0]) < 2 &&
+                Math.abs(lastCursor[1] - cursor[1]) < 2
+              ) {
+                idleTicks += 1;
+                if (idleTicks > 8) nextDelay = 480;
+              } else {
+                idleTicks = 0;
+                const centerX = pos.x + size.width / 2;
+                const centerY = pos.y + size.height / 2;
+                const nx = Math.max(-1, Math.min(1, (cursor[0] - centerX) / 420));
+                const ny = Math.max(-1, Math.min(1, (cursor[1] - centerY) / 360));
+                setGaze({ x: nx, y: ny });
+              }
+              lastCursor = cursor;
+            }
+          } catch {
+            nextDelay = 480;
           }
-        } catch {
-          // ignore
+        } else {
+          nextDelay = 600;
         }
         if (active) {
-          timerId = window.setTimeout(poll, 80);
+          timerId = window.setTimeout(poll, nextDelay);
         }
       };
-      timerId = window.setTimeout(poll, 120);
+      timerId = window.setTimeout(poll, 160);
     }
 
     return () => {
@@ -229,7 +295,13 @@ export const AvatarWindow: React.FC<AvatarWindowProps> = ({ settings }) => {
       window.removeEventListener("pointermove", onLocalMove);
       if (timerId !== null) clearTimeout(timerId);
     };
-  }, [avatarState, settings.avatar.idleAnimation, settings.lightweightMode]);
+  }, [
+    avatarState,
+    settings.assistantPaused,
+    settings.avatar.idleAnimation,
+    settings.lightweightMode,
+    settings.showFloatingAvatar,
+  ]);
 
   const persistCurrentGeometry = useCallback(
     async (sizeOverride?: number) => {
@@ -359,16 +431,50 @@ export const AvatarWindow: React.FC<AvatarWindowProps> = ({ settings }) => {
       style={{ background: "transparent" }}
       onContextMenu={handleContextMenu}
     >
-      {/* Subtle translucent speech bubble */}
-      {settings.avatar.showSpeechBubble && bubble && (
-        <button
-          type="button"
+      {/* Subtle translucent speech bubble (with quick Approve/Cancel controls when confirmation is pending) */}
+      {(pendingConfirm || (settings.avatar.showSpeechBubble && bubble)) && (
+        <div
           data-no-drag
-          onClick={() => skydeskApi.openWindow("chat")}
-          className="mb-1.5 max-w-[220px] rounded-2xl border border-slate-200/70 bg-white/88 px-3 py-1.5 text-left text-xs font-medium text-slate-800 shadow-sm backdrop-blur-md transition hover:bg-white dark:border-slate-700/70 dark:bg-slate-900/88 dark:text-slate-100"
+          className="mb-1.5 max-w-[230px] rounded-2xl border border-slate-200/70 bg-white/92 px-3 py-1.5 text-left text-xs font-medium text-slate-800 shadow-sm backdrop-blur-md transition dark:border-slate-700/70 dark:bg-slate-900/92 dark:text-slate-100"
         >
-          <span className="line-clamp-3">{bubble}</span>
-        </button>
+          <button
+            type="button"
+            onClick={() => skydeskApi.openWindow("chat")}
+            className="block w-full text-left"
+          >
+            <span className="line-clamp-3">
+              {pendingConfirm ? pendingConfirm.summary : bubble}
+            </span>
+          </button>
+          {pendingConfirm && (
+            <div className="mt-1.5 flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const tid = pendingConfirm.taskId;
+                  setPendingConfirm(null);
+                  setBubble(null);
+                  skydeskApi.resolveConfirmation(tid, true);
+                }}
+                className="rounded-md bg-amber-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-amber-500"
+              >
+                Approve
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const tid = pendingConfirm.taskId;
+                  setPendingConfirm(null);
+                  setBubble(null);
+                  skydeskApi.resolveConfirmation(tid, false);
+                }}
+                className="rounded-md border border-slate-300 px-2 py-0.5 text-[10px] font-medium hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+        </div>
       )}
 
       {/* Active Microphone / Screen Capture / Paused pill indicators */}

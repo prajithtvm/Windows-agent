@@ -73,6 +73,25 @@ pub fn resolve_known_app(query: &str) -> Option<(&'static str, &'static str)> {
     None
 }
 
+fn ensure_app_permitted(
+    app_query: &str,
+    canonical: &str,
+    control: &ControlSettings,
+    guard: &SafetyGuard,
+) -> Result<(), String> {
+    let q_lower = app_query.trim().to_lowercase();
+    if control
+        .blocked_apps
+        .iter()
+        .any(|b| q_lower == b.to_lowercase() || q_lower.contains(&b.to_lowercase()))
+    {
+        return Err(format!(
+            "Application '{app_query}' is blocked by Computer Control safety permissions."
+        ));
+    }
+    guard.validate_app_allowed(canonical, control)
+}
+
 pub fn open_application(
     app_query: &str,
     control: &ControlSettings,
@@ -82,7 +101,7 @@ pub fn open_application(
         format!("Unrecognized application '{app_query}'. Add or launch via explicit safe allowlist.")
     })?;
 
-    guard.validate_app_allowed(canonical, control)?;
+    ensure_app_permitted(app_query, canonical, control, guard)?;
 
     // Always check running windows/processes first before launching another instance
     if switch_to_known_app(canonical).is_ok() {
@@ -294,7 +313,7 @@ pub fn open_new_tab_in_app(
         if !app_query.eq_ignore_ascii_case("browser") {
             let (canonical, _) = resolve_known_app(app_query)
                 .ok_or_else(|| format!("Unrecognized application '{app_query}'"))?;
-            guard.validate_app_allowed(canonical, control)?;
+            ensure_app_permitted(app_query, canonical, control, guard)?;
 
             if switch_to_known_app(canonical).is_ok() {
                 std::thread::sleep(std::time::Duration::from_millis(120));
@@ -361,7 +380,7 @@ pub fn close_application(
 ) -> Result<String, String> {
     let (canonical, executable) = resolve_known_app(app_query)
         .ok_or_else(|| format!("Cannot close unrecognized app '{app_query}'"))?;
-    guard.validate_app_allowed(canonical, control)?;
+    ensure_app_permitted(app_query, canonical, control, guard)?;
 
     #[cfg(windows)]
     {
@@ -1122,20 +1141,154 @@ pub fn close_active_window() -> Result<String, String> {
     }
 }
 
+#[cfg(all(not(windows), target_os = "linux"))]
+fn x11_minimize_non_skydesk_windows() -> bool {
+    let Ok(out) = Command::new("xprop")
+        .args(["-root", "_NET_CLIENT_LIST"])
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(list_part) = text.split('#').nth(1) else {
+        return false;
+    };
+    let mut minimized_any = false;
+    for raw_id in list_part.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let Ok(info) = Command::new("xprop")
+            .args(["-id", raw_id, "_NET_WM_NAME", "WM_NAME", "WM_CLASS", "_NET_WM_WINDOW_TYPE"])
+            .output()
+        else {
+            continue;
+        };
+        let s = String::from_utf8_lossy(&info.stdout).to_lowercase();
+        if s.contains("window_type_desktop")
+            || s.contains("window_type_dock")
+            || s.contains("skydesk")
+        {
+            continue;
+        }
+        let hex_str = raw_id.trim_start_matches("0x");
+        if let Ok(id) = u64::from_str_radix(hex_str, 16) {
+            if x11_iconify_window(id) {
+                minimized_any = true;
+            }
+        }
+    }
+    minimized_any
+}
+
+#[cfg(windows)]
+fn win_minimize_non_skydesk_windows() -> bool {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, ShowWindow,
+        SW_MINIMIZE,
+    };
+
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return BOOL(1);
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        if copied <= 0 {
+            return BOOL(1);
+        }
+        let title = OsString::from_wide(&buf[..copied as usize])
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        let lower = title.to_lowercase();
+        if title.is_empty()
+            || lower.contains("skydesk")
+            || title == "Program Manager"
+            || lower.contains("taskbar")
+        {
+            return BOOL(1);
+        }
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        let count_ptr = &mut *(lparam.0 as *mut usize);
+        *count_ptr += 1;
+        BOOL(1)
+    }
+
+    let mut minimized = 0usize;
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut minimized as *mut _ as isize));
+    }
+    minimized > 0
+}
+
 pub fn show_desktop() -> Result<String, String> {
     #[cfg(windows)]
     {
+        if win_minimize_non_skydesk_windows() {
+            std::thread::sleep(std::time::Duration::from_millis(320));
+            return Ok("Uncovered Windows desktop while keeping SKYDESK open.".into());
+        }
         crate::windows_native::input::send_shortcut("Win+D")?;
+        std::thread::sleep(std::time::Duration::from_millis(320));
         return Ok("Showing desktop (minimized windows).".into());
     }
     #[cfg(not(windows))]
     {
+        if x11_minimize_non_skydesk_windows() {
+            std::thread::sleep(std::time::Duration::from_millis(320));
+            return Ok("Uncovered desktop while keeping SKYDESK open.".into());
+        }
         if x11_show_desktop() {
+            std::thread::sleep(std::time::Duration::from_millis(320));
             return Ok("Showing desktop (minimized windows).".into());
         }
+        if Command::new("wmctrl")
+            .args(["-k", "on"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(320));
+            return Ok("Showing desktop via wmctrl.".into());
+        }
         crate::windows_native::input::send_shortcut("Super+D")?;
+        std::thread::sleep(std::time::Duration::from_millis(320));
         Ok("Showing desktop.".into())
     }
+}
+
+/// Safely lists item names (folders and files) in the user's Desktop directory without reading file contents.
+pub fn list_desktop_item_names(max_items: usize) -> Vec<String> {
+    let Ok(home) = user_home_dir() else {
+        return Vec::new();
+    };
+    let desktop = home.join("Desktop");
+    let Ok(entries) = std::fs::read_dir(&desktop) else {
+        return Vec::new();
+    };
+    let guard = SafetyGuard::new();
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if guard.validate_resolved_path(&p).is_err() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let kind = if p.is_dir() { "Folder" } else { "File" };
+        items.push(format!("[{kind}] {name}"));
+    }
+    items.sort();
+    items.truncate(max_items);
+    items
 }
 
 /// Focuses the active browser/app window (if SKYDESK Chat is currently focused) and sends a shortcut.
@@ -1246,6 +1399,10 @@ fn walk_matching_paths(
             break;
         }
         let p = entry.path();
+        let guard = SafetyGuard::new();
+        if guard.validate_resolved_path(&p).is_err() {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().to_lowercase();
         if name.starts_with('.') || name == "node_modules" || name == "target" {
             continue;
@@ -1308,7 +1465,7 @@ pub fn dictate_in_app(
     if let Some(raw_app) = app_query {
         let (canonical, _) = resolve_known_app(raw_app)
             .ok_or_else(|| format!("Unrecognized application '{raw_app}'."))?;
-        guard.validate_app_allowed(canonical, control)?;
+        ensure_app_permitted(raw_app, canonical, control, guard)?;
 
         let was_open = switch_to_known_app(canonical).is_ok();
         if was_open {
@@ -1505,13 +1662,24 @@ fn find_entry_case_insensitive(dir: &PathBuf, name_query: &str) -> Option<PathBu
 
 /// Resolves a file or folder path across Windows and Linux, with case-insensitive matching
 /// in standard folders (`Desktop`, `Home`, `Downloads`, `Documents`, `Pictures`, etc.).
+/// Always validates the resolved path against OS system and protected secret boundaries.
 pub fn resolve_user_path(raw_target: &str, location_hint: Option<&str>) -> Result<PathBuf, String> {
+    let resolved = resolve_user_path_inner(raw_target, location_hint)?;
+    SafetyGuard::new().validate_resolved_path(&resolved)?;
+    Ok(resolved)
+}
+
+fn resolve_user_path_inner(raw_target: &str, location_hint: Option<&str>) -> Result<PathBuf, String> {
     let cleaned_raw = raw_target.trim().trim_matches('"').trim_matches('\'');
     if cleaned_raw.is_empty() {
         return Err("Specify a file or folder path.".into());
     }
     if cleaned_raw.contains("..") {
         return Err("Parent directory traversal ('..') is not allowed in path commands.".into());
+    }
+    SafetyGuard::new().validate_safe_user_path(cleaned_raw)?;
+    if let Some(loc) = location_hint {
+        SafetyGuard::new().validate_safe_user_path(loc)?;
     }
 
     let expanded = expand_home_prefix(cleaned_raw);
@@ -1607,13 +1775,18 @@ pub fn open_user_path(raw_target: &str, location_hint: Option<&str>) -> Result<S
     }
 }
 
-/// Safely renames a file or folder within its parent directory (never overwrites existing files).
-pub fn rename_user_path(
+/// Validates and computes exact `(old_path, new_path)` for rename BEFORE prompting user confirmation.
+pub fn preview_rename_user_path(
     old_target: &str,
     new_name: &str,
     location_hint: Option<&str>,
-) -> Result<String, String> {
+) -> Result<(PathBuf, PathBuf), String> {
+    let guard = SafetyGuard::new();
+    guard.validate_safe_user_path(old_target)?;
+    guard.validate_safe_user_path(new_name)?;
     let old_path = resolve_user_path(old_target, location_hint)?;
+    guard.validate_destructive_target(&old_path)?;
+
     let cleaned_new = new_name.trim().trim_matches('"').trim_matches('\'');
     if cleaned_new.is_empty()
         || cleaned_new.contains('/')
@@ -1634,12 +1807,23 @@ pub fn rename_user_path(
         .parent()
         .ok_or_else(|| "Cannot determine parent directory for rename.".to_string())?;
     let new_path = parent.join(&final_new_name);
+    guard.validate_resolved_path(&new_path)?;
     if new_path.exists() {
         return Err(format!(
             "Cannot rename because '{}' already exists.",
             new_path.display()
         ));
     }
+    Ok((old_path, new_path))
+}
+
+/// Safely renames a file or folder within its parent directory (never overwrites existing files).
+pub fn rename_user_path(
+    old_target: &str,
+    new_name: &str,
+    location_hint: Option<&str>,
+) -> Result<String, String> {
+    let (old_path, new_path) = preview_rename_user_path(old_target, new_name, location_hint)?;
 
     std::fs::rename(&old_path, &new_path)
         .map_err(|e| format!("Failed to rename '{}': {e}", old_path.display()))?;
@@ -1648,16 +1832,132 @@ pub fn rename_user_path(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(old_target);
+    let final_new_name = new_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(new_name);
+    let parent_display = old_path
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
     Ok(format!(
         "Renamed '{}' to '{}' in '{}'.",
-        old_label,
-        final_new_name,
-        parent.display()
+        old_label, final_new_name, parent_display
     ))
+}
+
+/// Validates and resolves the exact target path BEFORE prompting user confirmation for deletion.
+pub fn preview_delete_user_path(
+    raw_target: &str,
+    location_hint: Option<&str>,
+) -> Result<PathBuf, String> {
+    let guard = SafetyGuard::new();
+    guard.validate_safe_user_path(raw_target)?;
+    let target_path = resolve_user_path(raw_target, location_hint)?;
+    guard.validate_destructive_target(&target_path)?;
+    Ok(target_path)
+}
+
+/// Safely moves a validated user file or folder to the system Recycle Bin / Trash
+/// (never deletes OS system files, protected secret files, or top-level user directories).
+pub fn delete_user_path(raw_target: &str, location_hint: Option<&str>) -> Result<String, String> {
+    let target_path = preview_delete_user_path(raw_target, location_hint)?;
+    let kind = if target_path.is_dir() { "folder" } else { "file" };
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::{
+            SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+            FO_DELETE, SHFILEOPSTRUCTW,
+        };
+
+        let mut wide: Vec<u16> = target_path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        wide.push(0); // double-null terminated
+
+        let mut op = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(wide.as_ptr()),
+            fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0)
+                as u16,
+            ..Default::default()
+        };
+        let code = unsafe { SHFileOperationW(&mut op) };
+        if code != 0 || op.fAnyOperationsAborted.as_bool() {
+            return Err(format!(
+                "Failed to move {kind} '{}' to Recycle Bin (code {code}).",
+                target_path.display()
+            ));
+        }
+        return Ok(format!(
+            "Moved {kind} '{}' to the Windows Recycle Bin.",
+            target_path.display()
+        ));
+    }
+
+    #[cfg(not(windows))]
+    {
+        if Command::new("gio")
+            .arg("trash")
+            .arg(&target_path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return Ok(format!("Moved {kind} '{}' to Trash.", target_path.display()));
+        }
+        if Command::new("kioclient5")
+            .arg("move")
+            .arg(&target_path)
+            .arg("trash:/")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return Ok(format!("Moved {kind} '{}' to Trash.", target_path.display()));
+        }
+
+        // Freedesktop Trash fallback (~/.local/share/Trash/files)
+        let home = user_home_dir()?;
+        let trash_files = home.join(".local/share/Trash/files");
+        let trash_info = home.join(".local/share/Trash/info");
+        std::fs::create_dir_all(&trash_files)
+            .map_err(|e| format!("Failed to prepare Trash directory: {e}"))?;
+        std::fs::create_dir_all(&trash_info)
+            .map_err(|e| format!("Failed to prepare Trash info directory: {e}"))?;
+
+        let base_name = target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("item");
+        let mut dest_name = base_name.to_string();
+        let mut dest = trash_files.join(&dest_name);
+        if dest.exists() {
+            let ts = chrono::Utc::now().timestamp();
+            dest_name = format!("{base_name}.{ts}");
+            dest = trash_files.join(&dest_name);
+        }
+        let info_content = format!(
+            "[Trash Info]\nPath={}\nDeletionDate={}\n",
+            target_path.display(),
+            chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S")
+        );
+        let _ = std::fs::write(trash_info.join(format!("{dest_name}.trashinfo")), info_content);
+        std::fs::rename(&target_path, &dest)
+            .map_err(|e| format!("Failed to move {kind} '{}' to Trash: {e}", target_path.display()))?;
+        Ok(format!("Moved {kind} '{}' to Trash.", target_path.display()))
+    }
 }
 
 /// Creates a new folder in the requested standard or absolute location.
 pub fn create_user_folder(folder_name: &str, location_hint: Option<&str>) -> Result<String, String> {
+    let guard = SafetyGuard::new();
+    guard.validate_safe_user_path(folder_name)?;
+    if let Some(loc) = location_hint {
+        guard.validate_safe_user_path(loc)?;
+    }
     let cleaned = folder_name.trim().trim_matches('"').trim_matches('\'');
     if cleaned.is_empty() || cleaned.contains("..") {
         return Err("Invalid folder name.".into());
@@ -1673,6 +1973,7 @@ pub fn create_user_folder(folder_name: &str, location_hint: Option<&str>) -> Res
         user_home_dir()?.join("Desktop").join(cleaned)
     };
 
+    guard.validate_resolved_path(&target)?;
     if target.exists() {
         return Err(format!("Folder '{}' already exists.", target.display()));
     }
@@ -1836,6 +2137,9 @@ fn walk_limited(
             break;
         }
         let path = entry.path();
+        if SafetyGuard::new().validate_resolved_path(&path).is_err() {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().to_lowercase();
         if name.starts_with('.') || name == "node_modules" {
             continue;
@@ -1879,6 +2183,14 @@ mod tests {
         assert!(!file_path.exists());
 
         assert!(resolve_user_path("../secret", None).is_err());
+        assert!(resolve_user_path("/etc/passwd", None).is_err());
+        assert!(preview_delete_user_path("/etc/hosts", None).is_err());
+
+        let guard = SafetyGuard::new();
+        let ctrl = ControlSettings::default();
+        assert!(open_application("cmd", &ctrl, &guard).is_err());
+        assert!(open_application("powershell", &ctrl, &guard).is_err());
+
         let _ = std::fs::remove_dir_all(&temp_base);
     }
 }

@@ -69,6 +69,10 @@ const DEFAULT_SETTINGS: AppSettings = {
     blockedApps: ["regedit", "powershell", "cmd", "diskpart"],
     maxAutomationSteps: 12,
     usePlaywrightForBrowser: true,
+    backgroundMode: true,
+    privateCaptureMode: false,
+    privateCaptureApps: [],
+    dryRunMode: false,
   },
   privacy: {
     storeConversationsLocally: true,

@@ -148,6 +148,10 @@ export interface ControlSettings {
   blockedApps: string[];
   maxAutomationSteps: number;
   usePlaywrightForBrowser: boolean;
+  backgroundMode?: boolean;
+  privateCaptureMode?: boolean;
+  privateCaptureApps?: string[];
+  dryRunMode?: boolean;
 }
 
 export interface PrivacySettings {
@@ -266,6 +270,13 @@ export interface ComputerUseStepEvent {
   detail: string | null;
   requiresConfirmation: boolean;
   confirmationReason: string | null;
+}
+
+export interface PendingConfirmationEvent {
+  taskId: string;
+  actionKind: string;
+  summary: string;
+  detail: string | null;
 }
 
 export interface ChatReplyPayload {

@@ -120,10 +120,27 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
   }, [previewSpeaking]);
 
   const wipeDialogRef = useRef<HTMLDialogElement | null>(null);
+  const lastEscTimeRef = useRef(0);
 
   useEffect(() => {
     setDraft(settings);
   }, [settings]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        const now = Date.now();
+        if (now - lastEscTimeRef.current < 450) {
+          lastEscTimeRef.current = 0;
+          if (isTauriRuntime()) skydeskApi.triggerEmergencyStop().catch(() => {});
+        } else {
+          lastEscTimeRef.current = now;
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   useEffect(() => {
     if (activeTab === "avatar" && isTauriRuntime() && savedAvatars.length === 0) {
@@ -1912,15 +1929,20 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
                   ["allowMouse", "Allow mouse movement, clicking, dragging & scrolling"],
                   ["allowKeyboard", "Allow keyboard typing and shortcuts"],
                   ["allowScreenshot", "Allow on-demand screen capture"],
-                  ["confirmSensitiveActions", "Require confirmation before sensitive operations (delete, email, pay, security)"],
+                  ["confirmSensitiveActions", "Require confirmation before sensitive operations (delete & rename always ask)"],
                   ["usePlaywrightForBrowser", "Use Playwright bridge for multi-step browser tasks when installed"],
+                  ["backgroundMode", "Background mode (prefer UI Automation / Playwright without hijacking cursor)"],
+                  ["privateCaptureMode", "Private capture mode (crop screenshots strictly to active/allowed window)"],
+                  ["dryRunMode", "Dry-run simulation mode (preview planned actions without modifying OS or files)"],
                 ] as const
               ).map(([key, label]) => (
                 <label key={key} className="flex cursor-pointer items-center justify-between py-1">
                   <span>{label}</span>
                   <input
                     type="checkbox"
-                    checked={Boolean(draft.control[key])}
+                    checked={Boolean(
+                      draft.control[key] ?? (key === "backgroundMode" ? true : false)
+                    )}
                     onChange={(e) =>
                       persist({
                         ...draft,
@@ -1931,6 +1953,33 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
                   />
                 </label>
               ))}
+
+              {draft.control.privateCaptureMode && (
+                <div>
+                  <label htmlFor="ctrl-private-apps" className="block text-[11px] text-[var(--text-secondary)]">
+                    Private Capture Allowed Apps (optional, comma-separated window/app names)
+                  </label>
+                  <input
+                    id="ctrl-private-apps"
+                    placeholder="Leave blank to capture only active non-SKYDESK window"
+                    value={(draft.control.privateCaptureApps || []).join(", ")}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        control: {
+                          ...draft.control,
+                          privateCaptureApps: e.target.value
+                            .split(",")
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        },
+                      })
+                    }
+                    onBlur={() => persist(draft)}
+                    className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-window)] px-2.5 py-1.5"
+                  />
+                </div>
+              )}
 
               <div>
                 <label htmlFor="ctrl-allowed" className="block text-[11px] text-[var(--text-secondary)]">
@@ -1980,7 +2029,12 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
                 />
               </div>
 
-              <div className="flex items-center gap-2 pt-2">
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                Emergency kill switch: press <strong>Esc twice</strong> inside any SKYDESK window or{" "}
+                <strong>{draft.shortcuts.emergencyStop}</strong> globally to stop automation and release held modifier keys.
+              </p>
+
+              <div className="flex items-center gap-2 pt-1">
                 <button
                   type="button"
                   onClick={() => skydeskApi.triggerEmergencyStop()}

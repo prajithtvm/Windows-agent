@@ -9,7 +9,9 @@ use ai::level1::LocalUiSignal;
 use ai::router::route_chat_request;
 use base64::Engine;
 use chrono::Utc;
-use computer_use::agent::{run_computer_use_task, ConfirmationHub, OperatorContext};
+use computer_use::agent::{
+    run_computer_use_task, ConfirmationHub, OperatorContext, PendingConfirmationInfo,
+};
 use models::{
     AiProviderKind, ApiKeyStatus, AppSettings, AvatarInteractionState, ChatMessage,
     ChatReplyPayload, Conversation, CustomImageTransform, FaceOverlayTransform, PrivacyStatus,
@@ -62,6 +64,13 @@ struct NavigationEvent {
     target: String,
     tab: Option<String>,
     mode: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfirmationClearedEvent {
+    task_id: String,
+    approved: bool,
 }
 
 fn emit_avatar_state(app: &AppHandle, state: &AppState, next: AvatarInteractionState) {
@@ -140,6 +149,8 @@ fn register_shortcuts(app: &AppHandle, settings: &AppSettings) {
                 "emergency_stop" => {
                     let st = app_handle.state::<AppState>();
                     st.guard.trigger_emergency_stop();
+                    st.confirm_hub.cancel_all();
+                    windows_native::input::release_all_modifiers();
                     if let Ok(c) = st.cancel_generation.lock() {
                         c.store(true, Ordering::SeqCst);
                     }
@@ -150,6 +161,13 @@ fn register_shortcuts(app: &AppHandle, settings: &AppSettings) {
                     }
                     emit_privacy(app_handle, &st);
                     emit_avatar_state(app_handle, &st, AvatarInteractionState::Paused);
+                    let _ = app_handle.emit(
+                        "skydesk://confirmation-cleared",
+                        ConfirmationClearedEvent {
+                            task_id: String::new(),
+                            approved: false,
+                        },
+                    );
                     let _ = app_handle.emit(
                         "skydesk://bubble",
                         BubbleEvent {
@@ -464,7 +482,7 @@ fn clear_all_history(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn capture_screen_context(
+async fn capture_screen_context(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ScreenContext, String> {
@@ -476,7 +494,16 @@ fn capture_screen_context(
         p.screen_capture_active = true;
     }
     emit_privacy(&app, &state);
-    let result = windows_native::capture::capture_screen_on_demand();
+
+    let priv_mode = settings.control.private_capture_mode;
+    let priv_apps = settings.control.private_capture_apps.clone();
+    let lw = settings.lightweight_mode;
+    let result = tokio::task::spawn_blocking(move || {
+        windows_native::capture::capture_screen_with_options(priv_mode, &priv_apps, lw)
+    })
+    .await
+    .map_err(|e| format!("Capture worker failed: {e}"))?;
+
     if let Ok(mut p) = state.privacy.lock() {
         p.screen_capture_active = false;
     }
@@ -490,12 +517,23 @@ fn stop_generation(app: AppHandle, state: State<'_, AppState>) {
         flag.store(true, Ordering::SeqCst);
     }
     state.guard.trigger_emergency_stop();
+    state.confirm_hub.cancel_all();
+    windows_native::input::release_all_modifiers();
+    let _ = app.emit(
+        "skydesk://confirmation-cleared",
+        ConfirmationClearedEvent {
+            task_id: String::new(),
+            approved: false,
+        },
+    );
     emit_avatar_state(&app, &state, AvatarInteractionState::Idle);
 }
 
 #[tauri::command]
 fn trigger_emergency_stop(app: AppHandle, state: State<'_, AppState>) {
     state.guard.trigger_emergency_stop();
+    state.confirm_hub.cancel_all();
+    windows_native::input::release_all_modifiers();
     if let Ok(flag) = state.cancel_generation.lock() {
         flag.store(true, Ordering::SeqCst);
     }
@@ -506,6 +544,13 @@ fn trigger_emergency_stop(app: AppHandle, state: State<'_, AppState>) {
     }
     emit_privacy(&app, &state);
     emit_avatar_state(&app, &state, AvatarInteractionState::Paused);
+    let _ = app.emit(
+        "skydesk://confirmation-cleared",
+        ConfirmationClearedEvent {
+            task_id: String::new(),
+            approved: false,
+        },
+    );
     let _ = app.emit(
         "skydesk://bubble",
         BubbleEvent {
@@ -526,8 +571,26 @@ fn reset_emergency_stop(app: AppHandle, state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-fn resolve_confirmation(state: State<'_, AppState>, task_id: String, approved: bool) {
-    state.confirm_hub.resolve(&task_id, approved);
+fn resolve_confirmation(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+    approved: bool,
+) {
+    if task_id.trim().is_empty() {
+        state.confirm_hub.resolve_latest(approved);
+    } else {
+        state.confirm_hub.resolve(&task_id, approved);
+    }
+    let _ = app.emit(
+        "skydesk://confirmation-cleared",
+        ConfirmationClearedEvent { task_id, approved },
+    );
+}
+
+#[tauri::command]
+fn get_pending_confirmation(state: State<'_, AppState>) -> Option<PendingConfirmationInfo> {
+    state.confirm_hub.active_pending()
 }
 
 #[tauri::command]
@@ -543,6 +606,67 @@ async fn send_message(
     let settings = state.storage.load_settings()?;
     if settings.assistant_paused {
         return Err("SKYDESK is currently paused. Unpause from the avatar context menu or Settings.".into());
+    }
+
+    // If a confirmation prompt is currently awaiting user approval (chat/voice), answer it directly
+    if let Some(pending) = state.confirm_hub.active_pending() {
+        if let Some(approved) = security::permissions::parse_confirmation_reply(&prompt) {
+            state.confirm_hub.resolve(&pending.task_id, approved);
+            let _ = app.emit(
+                "skydesk://confirmation-cleared",
+                ConfirmationClearedEvent {
+                    task_id: pending.task_id,
+                    approved,
+                },
+            );
+            let reply_text = if approved {
+                "Confirmed. Proceeding with the action.".to_string()
+            } else {
+                "Cancelled. No files were changed.".to_string()
+            };
+            let user_msg = ChatMessage {
+                id: Uuid::new_v4().to_string(),
+                conversation_id: conversation_id.clone(),
+                role: "user".into(),
+                content: prompt,
+                timestamp: Utc::now().to_rfc3339(),
+                source_mode: source_mode.clone(),
+                execution_tier: None,
+                tokens_used: 0,
+                has_screenshot: false,
+            };
+            let assistant_msg = ChatMessage {
+                id: Uuid::new_v4().to_string(),
+                conversation_id: conversation_id.clone(),
+                role: "assistant".into(),
+                content: reply_text.clone(),
+                timestamp: Utc::now().to_rfc3339(),
+                source_mode,
+                execution_tier: Some("level1_local".into()),
+                tokens_used: 0,
+                has_screenshot: false,
+            };
+            return Ok(ChatReplyPayload {
+                conversation_id,
+                user_message: user_msg,
+                assistant_message: assistant_msg,
+                spoken_summary: reply_text,
+                execution_tier: "level1_local".into(),
+            });
+        }
+    }
+
+    // Strict OS system-file / protected-path pre-flight check before any local or AI processing
+    if let Err(err) = state.guard.validate_prompt_paths(&prompt) {
+        emit_avatar_state(&app, &state, AvatarInteractionState::Error);
+        let _ = app.emit(
+            "skydesk://bubble",
+            BubbleEvent {
+                text: err.clone(),
+                state: AvatarInteractionState::Error,
+            },
+        );
+        return Err(err);
     }
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -573,32 +697,16 @@ async fn send_message(
 
     emit_avatar_state(&app, &state, AvatarInteractionState::Thinking);
 
-    // On-demand screen capture ONLY when user asks about screen
-    let mut screen_ctx: Option<ScreenContext> = None;
-    if include_screen {
-        if !settings.control.allow_screenshot {
-            emit_avatar_state(&app, &state, AvatarInteractionState::Error);
-            return Err("Screenshot permission is disabled in Settings -> Computer Control.".into());
-        }
-        if let Ok(mut p) = state.privacy.lock() {
-            p.screen_capture_active = true;
-        }
-        emit_privacy(&app, &state);
-        screen_ctx = Some(windows_native::capture::capture_screen_on_demand()?);
-        if let Ok(mut p) = state.privacy.lock() {
-            p.screen_capture_active = false;
-        }
-        emit_privacy(&app, &state);
-    }
-
     let op_snapshot = state
         .operator_ctx
         .lock()
         .map(|c| c.clone())
         .unwrap_or_default();
 
-    let is_direct_local = ai::level1::is_local_command(&prompt);
-    let lower_prompt = prompt.to_lowercase();
+    let norm_prompt = ai::level1::normalize_for_intent(&prompt);
+    let parsed_local = ai::level1::parse_local_command(&prompt);
+    let is_direct_local = parsed_local.is_some();
+    let lower_prompt = norm_prompt.to_lowercase();
     let is_pure_question = lower_prompt.trim_start().starts_with("what ")
         || lower_prompt.trim_start().starts_with("who ")
         || lower_prompt.trim_start().starts_with("why ")
@@ -606,22 +714,27 @@ async fn send_message(
         || lower_prompt.trim_start().starts_with("where ")
         || lower_prompt.trim_start().starts_with("explain ")
         || lower_prompt.trim_start().starts_with("tell me ")
+        || lower_prompt.trim_start().starts_with("summarize ")
+        || lower_prompt.trim_start().starts_with("read ")
         || lower_prompt.trim_start().starts_with("how does ")
         || lower_prompt.trim_start().starts_with("how do ");
     let has_action_context = [
-        "open", "close", "rename", "folder", "file", "desktop", "home", "downloads", "documents",
-        "drive", "window", "notepad", "editor", "chrome", "firefox", "edge", "browser", "figma",
-        "terminal", "vscode", "vs code", "project",
+        "open", "close", "rename", "delete", "remove", "trash", "folder", "file", "desktop",
+        "home", "downloads", "documents", "drive", "window", "notepad", "editor", "chrome",
+        "firefox", "edge", "browser", "figma", "terminal", "vscode", "vs code", "project",
     ]
     .iter()
     .any(|ctx| lower_prompt.contains(ctx));
     let has_action_verb = [
         "open ",
-        "opene ",
         "launch ",
         "start ",
         "close ",
         "rename ",
+        "delete ",
+        "remove ",
+        "trash ",
+        "erase ",
         "create folder",
         "make folder",
         "click ",
@@ -633,6 +746,7 @@ async fn send_message(
         "hover ",
         "point to ",
         "select ",
+        "highlight ",
         "find ",
         "load ",
         "fill the ",
@@ -679,14 +793,212 @@ async fn send_message(
     let inferred_control =
         computer_control_mode || (!is_pure_question && (has_action_verb || has_followup_ref));
 
+    let auto_screen_query = !inferred_control
+        && !is_direct_local
+        && [
+            "on screen",
+            "on my screen",
+            "displayed",
+            "what is typed",
+            "what did i type",
+            "what i typed",
+            "what is written",
+            "what's written",
+            "what's typed",
+            "read what",
+            "read this",
+            "check what",
+            "this error",
+            "this page",
+            "this window",
+            "explain this",
+            "summarize this",
+            "desktop items",
+            "on my desktop",
+        ]
+        .iter()
+        .any(|kw| lower_prompt.contains(kw));
+    let force_desktop_capture = computer_use::agent::mentions_desktop_target(&norm_prompt);
+
+    // On-demand screen capture when Ask Screen is active OR query clearly asks about screen/typed content
+    let mut screen_ctx: Option<ScreenContext> = None;
+    if include_screen || (auto_screen_query && settings.control.allow_screenshot) {
+        if !settings.control.allow_screenshot {
+            emit_avatar_state(&app, &state, AvatarInteractionState::Error);
+            return Err("Screenshot permission is disabled in Settings -> Computer Control.".into());
+        }
+        if let Ok(mut p) = state.privacy.lock() {
+            p.screen_capture_active = true;
+        }
+        emit_privacy(&app, &state);
+        let priv_mode = settings.control.private_capture_mode;
+        let priv_apps = settings.control.private_capture_apps.clone();
+        let lw = settings.lightweight_mode;
+        screen_ctx = Some(
+            tokio::task::spawn_blocking(move || {
+                windows_native::capture::capture_screen_with_goal(
+                    priv_mode,
+                    &priv_apps,
+                    lw,
+                    force_desktop_capture,
+                )
+            })
+            .await
+            .map_err(|e| format!("Capture worker failed: {e}"))??,
+        );
+        if let Ok(mut p) = state.privacy.lock() {
+            p.screen_capture_active = false;
+        }
+        emit_privacy(&app, &state);
+    }
+
+    // Level 1 local execution (with dry-run + mandatory Delete/Rename Chat/Voice/Click confirmation)
     let level1_outcome = if !include_screen && !computer_control_mode {
-        ai::level1::try_execute_local_with_context(
-            &prompt,
-            &settings,
-            &state.guard,
-            op_snapshot.last_app.as_deref(),
-            op_snapshot.last_folder.as_deref(),
-        )
+        if let Some(cmd) = parsed_local {
+            if settings.control.dry_run_mode {
+                if let Some(sim_reply) = ai::level1::describe_dry_run_command(&cmd) {
+                    Some(Ok(ai::level1::Level1Result {
+                        reply: sim_reply,
+                        ui_signal: None,
+                    }))
+                } else {
+                    let s = settings.clone();
+                    let g = state.guard.clone();
+                    let b = op_snapshot.last_app.clone();
+                    let f = op_snapshot.last_folder.clone();
+                    let exec_res = tokio::task::spawn_blocking(move || {
+                        ai::level1::execute_confirmed_local_command(
+                            cmd,
+                            &s,
+                            &g,
+                            b.as_deref(),
+                            f.as_deref(),
+                        )
+                    })
+                    .await
+                    .map_err(|e| format!("Local command worker failed: {e}"))?;
+                    Some(exec_res)
+                }
+            } else {
+                let inspect_cmd = cmd.clone();
+                let confirm_info_res = tokio::task::spawn_blocking(move || {
+                    ai::level1::inspect_local_confirmation(&inspect_cmd)
+                })
+                .await
+                .map_err(|e| format!("Path validation worker failed: {e}"))?;
+
+                match confirm_info_res {
+                    Err(err_msg) => Some(Err(err_msg)),
+                    Ok(Some(pending_confirm)) => {
+                        let task_id = Uuid::new_v4().to_string();
+                        let step_ev = models::ComputerUseStepEvent {
+                            task_id: task_id.clone(),
+                            step_index: 0,
+                            phase: "awaiting_confirmation".into(),
+                            summary: pending_confirm.prompt_text.clone(),
+                            detail: Some(pending_confirm.detail.clone()),
+                            requires_confirmation: true,
+                            confirmation_reason: Some(pending_confirm.prompt_text.clone()),
+                        };
+                        let _ = app.emit("skydesk://computer-use-step", step_ev);
+                        let _ = app.emit(
+                            "skydesk://confirmation-requested",
+                            PendingConfirmationInfo {
+                                task_id: task_id.clone(),
+                                action_kind: pending_confirm.action_kind.clone(),
+                                summary: pending_confirm.prompt_text.clone(),
+                                detail: Some(pending_confirm.detail.clone()),
+                            },
+                        );
+                        let _ = app.emit(
+                            "skydesk://bubble",
+                            BubbleEvent {
+                                text: pending_confirm.prompt_text.clone(),
+                                state: AvatarInteractionState::Speaking,
+                            },
+                        );
+                        emit_avatar_state(&app, &state, AvatarInteractionState::Idle);
+
+                        let approved = state
+                            .confirm_hub
+                            .wait_for_decision_with_info(
+                                PendingConfirmationInfo {
+                                    task_id: task_id.clone(),
+                                    action_kind: pending_confirm.action_kind,
+                                    summary: pending_confirm.prompt_text,
+                                    detail: Some(pending_confirm.detail),
+                                },
+                                &state.guard,
+                            )
+                            .await?;
+
+                        let _ = app.emit(
+                            "skydesk://confirmation-cleared",
+                            ConfirmationClearedEvent {
+                                task_id: task_id.clone(),
+                                approved,
+                            },
+                        );
+
+                        if !approved {
+                            let _ = app.emit(
+                                "skydesk://computer-use-step",
+                                models::ComputerUseStepEvent {
+                                    task_id,
+                                    step_index: 0,
+                                    phase: "stopped".into(),
+                                    summary: "User cancelled operation.".into(),
+                                    detail: None,
+                                    requires_confirmation: false,
+                                    confirmation_reason: None,
+                                },
+                            );
+                            Some(Ok(ai::level1::Level1Result {
+                                reply: "Cancelled. No files or folders were changed.".into(),
+                                ui_signal: None,
+                            }))
+                        } else {
+                            let s = settings.clone();
+                            let g = state.guard.clone();
+                            let b = op_snapshot.last_app.clone();
+                            let f = op_snapshot.last_folder.clone();
+                            let exec_res = tokio::task::spawn_blocking(move || {
+                                ai::level1::execute_confirmed_local_command(
+                                    cmd,
+                                    &s,
+                                    &g,
+                                    b.as_deref(),
+                                    f.as_deref(),
+                                )
+                            })
+                            .await
+                            .map_err(|e| format!("Local command worker failed: {e}"))?;
+                            Some(exec_res)
+                        }
+                    }
+                    Ok(None) => {
+                        let s = settings.clone();
+                        let g = state.guard.clone();
+                        let b = op_snapshot.last_app.clone();
+                        let f = op_snapshot.last_folder.clone();
+                        let exec_res = tokio::task::spawn_blocking(move || {
+                            ai::level1::execute_confirmed_local_command(
+                                cmd,
+                                &s,
+                                &g,
+                                b.as_deref(),
+                                f.as_deref(),
+                            )
+                        })
+                        .await
+                        .map_err(|e| format!("Local command worker failed: {e}"))?;
+                        Some(exec_res)
+                    }
+                }
+            }
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -723,7 +1035,7 @@ async fn send_message(
                             );
                         }
                         LocalUiSignal::TakeScreenshot => {
-                            let _ = capture_screen_context(app.clone(), state.clone());
+                            let _ = capture_screen_context(app.clone(), state.clone()).await;
                         }
                         LocalUiSignal::PauseAssistant => {
                             let mut updated = settings.clone();
@@ -770,10 +1082,40 @@ async fn send_message(
             &state.confirm_hub,
             cancel_flag.clone(),
             |step_ev| {
+                if step_ev.requires_confirmation {
+                    let msg = step_ev
+                        .confirmation_reason
+                        .clone()
+                        .unwrap_or_else(|| step_ev.summary.clone());
+                    let _ = app.emit(
+                        "skydesk://confirmation-requested",
+                        PendingConfirmationInfo {
+                            task_id: step_ev.task_id.clone(),
+                            action_kind: "computer_use".into(),
+                            summary: msg.clone(),
+                            detail: step_ev.detail.clone(),
+                        },
+                    );
+                    let _ = app.emit(
+                        "skydesk://bubble",
+                        BubbleEvent {
+                            text: msg,
+                            state: AvatarInteractionState::Speaking,
+                        },
+                    );
+                }
                 let _ = app.emit("skydesk://computer-use-step", step_ev);
             },
         )
         .await;
+
+        let _ = app.emit(
+            "skydesk://confirmation-cleared",
+            ConfirmationClearedEvent {
+                task_id: String::new(),
+                approved: false,
+            },
+        );
 
         match res {
             Ok((summary, toks)) => {
@@ -844,7 +1186,7 @@ async fn send_message(
                             );
                         }
                         LocalUiSignal::TakeScreenshot => {
-                            let _ = capture_screen_context(app.clone(), state.clone());
+                            let _ = capture_screen_context(app.clone(), state.clone()).await;
                         }
                         LocalUiSignal::PauseAssistant => {
                             let mut updated = settings.clone();
@@ -1443,6 +1785,7 @@ pub fn run() {
             trigger_emergency_stop,
             reset_emergency_stop,
             resolve_confirmation,
+            get_pending_confirmation,
             send_message,
             list_quick_actions,
             save_quick_action,

@@ -185,6 +185,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_false() -> bool {
+    false
+}
+
 fn default_neural_voice() -> String {
     "Aoede".into()
 }
@@ -278,6 +282,14 @@ pub struct ControlSettings {
     pub blocked_apps: Vec<String>,
     pub max_automation_steps: u32,
     pub use_playwright_for_browser: bool,
+    #[serde(default = "default_true")]
+    pub background_mode: bool,
+    #[serde(default = "default_false")]
+    pub private_capture_mode: bool,
+    #[serde(default)]
+    pub private_capture_apps: Vec<String>,
+    #[serde(default = "default_false")]
+    pub dry_run_mode: bool,
 }
 
 impl Default for ControlSettings {
@@ -308,6 +320,10 @@ impl Default for ControlSettings {
             ],
             max_automation_steps: 12,
             use_playwright_for_browser: true,
+            background_mode: true,
+            private_capture_mode: false,
+            private_capture_apps: vec![],
+            dry_run_mode: false,
         }
     }
 }

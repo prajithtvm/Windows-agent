@@ -9,6 +9,7 @@ import type {
   ChatMessage,
   ChatReplyPayload,
   Conversation,
+  PendingConfirmationEvent,
   PrivacyStatus,
   QuickAction,
   ScreenContext,
@@ -100,6 +101,8 @@ export const skydeskApi = {
   resetEmergencyStop: () => safeInvoke<void>("reset_emergency_stop"),
   resolveConfirmation: (taskId: string, approved: boolean) =>
     safeInvoke<void>("resolve_confirmation", { taskId, approved }),
+  getPendingConfirmation: () =>
+    safeInvoke<PendingConfirmationEvent | null>("get_pending_confirmation"),
 
   sendMessage: (params: {
     conversationId: string;
