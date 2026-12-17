@@ -1,13 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { PhysicalSize } from "@tauri-apps/api/dpi";
-import { Mic, Eye, Pause, MoreHorizontal } from "lucide-react";
+import { Mic, Eye, Pause, MoreHorizontal, ChevronLeft, ChevronRight } from "lucide-react";
 import type {
   AppSettings,
   AvatarExpression,
   AvatarInteractionState,
+  AvatarSettings,
   PendingConfirmationEvent,
   PrivacyStatus,
+  SavedCustomAvatar,
 } from "../types/skydesk";
 import { isTauriRuntime, skydeskApi, subscribeEvent } from "../services/tauriBridge";
 import { voiceEngine } from "../services/voiceService";
@@ -17,6 +19,48 @@ let hasPlayedOpeningIntro = false;
 
 interface AvatarWindowProps {
   settings: AppSettings;
+  onSettingsSaved?: (settings: AppSettings) => void;
+}
+
+export function findActiveSavedAvatarIndex(
+  savedAvatars: readonly SavedCustomAvatar[],
+  avatar: Pick<
+    AvatarSettings,
+    "customAvatarPath" | "customImageTransform" | "faceOverlayTransform"
+  >,
+  preferredId?: string | null
+): number {
+  if (savedAvatars.length === 0 || !avatar.customAvatarPath) {
+    return -1;
+  }
+  if (preferredId) {
+    const preferredIdx = savedAvatars.findIndex(
+      (av) => av.id === preferredId && av.imageDataUrl === avatar.customAvatarPath
+    );
+    if (preferredIdx !== -1) return preferredIdx;
+  }
+  const exactMatchIdx = savedAvatars.findIndex(
+    (av) =>
+      av.imageDataUrl === avatar.customAvatarPath &&
+      JSON.stringify(av.customImageTransform) ===
+        JSON.stringify(avatar.customImageTransform ?? {}) &&
+      JSON.stringify(av.faceOverlayTransform) ===
+        JSON.stringify(avatar.faceOverlayTransform ?? {})
+  );
+  if (exactMatchIdx !== -1) return exactMatchIdx;
+  return savedAvatars.findIndex((av) => av.imageDataUrl === avatar.customAvatarPath);
+}
+
+export function getNextSavedAvatarIndex(
+  savedCount: number,
+  currentIndex: number,
+  direction: -1 | 1
+): number {
+  if (savedCount <= 0) return -1;
+  if (currentIndex < 0 || currentIndex >= savedCount) {
+    return direction > 0 ? 0 : savedCount - 1;
+  }
+  return (currentIndex + direction + savedCount) % savedCount;
 }
 
 const CONTEXT_MENU_ITEMS: Array<{
@@ -41,7 +85,10 @@ const CONTEXT_MENU_ITEMS: Array<{
   { id: "exit_app", label: "Exit Application" },
 ];
 
-export const AvatarWindow: React.FC<AvatarWindowProps> = ({ settings }) => {
+export const AvatarWindow: React.FC<AvatarWindowProps> = ({
+  settings,
+  onSettingsSaved,
+}) => {
   const [avatarState, setAvatarState] = useState<AvatarInteractionState>(
     settings.assistantPaused ? "paused" : "idle"
   );
@@ -58,6 +105,8 @@ export const AvatarWindow: React.FC<AvatarWindowProps> = ({ settings }) => {
     assistantPaused: settings.assistantPaused,
   });
   const [avatarSize, setAvatarSize] = useState(settings.avatar.size || 200);
+  const [savedAvatars, setSavedAvatars] = useState<SavedCustomAvatar[]>([]);
+  const [selectedSavedId, setSelectedSavedId] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmationEvent | null>(null);
   const [fallbackMenuOpen, setFallbackMenuOpen] = useState(false);
   const [menuPos, setMenuPos] = useState({ x: 12, y: 12 });
@@ -66,6 +115,8 @@ export const AvatarWindow: React.FC<AvatarWindowProps> = ({ settings }) => {
   const exprTimerRef = useRef<number | null>(null);
   const lastEscTimeRef = useRef(0);
   const menuPopoverRef = useRef<HTMLDivElement | null>(null);
+  const latestPendingSettingsRef = useRef<AppSettings | null>(null);
+  const persistingSettingsRef = useRef(false);
 
   useEffect(() => {
     setAvatarSize(settings.avatar.size || 200);
@@ -117,6 +168,28 @@ export const AvatarWindow: React.FC<AvatarWindowProps> = ({ settings }) => {
     let unlistenExpr = () => {};
     let unlistenConfirmReq = () => {};
     let unlistenConfirmClear = () => {};
+    let unlistenAvatarsUpdated = () => {};
+
+    const loadSavedAvatars = () => {
+      if (!isTauriRuntime()) return;
+      skydeskApi
+        .listCustomAvatarPresets()
+        .then((items) => {
+          if (!cancelled) {
+            setSavedAvatars(items);
+          }
+        })
+        .catch(() => {});
+    };
+
+    loadSavedAvatars();
+
+    subscribeEvent<void>("skydesk://avatars-updated", () => {
+      loadSavedAvatars();
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenAvatarsUpdated = fn;
+    });
 
     subscribeEvent<AvatarInteractionState>("skydesk://avatar-state", (s) => {
       setAvatarState(s);
@@ -217,6 +290,7 @@ export const AvatarWindow: React.FC<AvatarWindowProps> = ({ settings }) => {
       unlistenExpr();
       unlistenConfirmReq();
       unlistenConfirmClear();
+      unlistenAvatarsUpdated();
     };
   }, []);
 
@@ -395,7 +469,7 @@ export const AvatarWindow: React.FC<AvatarWindowProps> = ({ settings }) => {
       if (isTauriRuntime()) {
         try {
           await getCurrentWebviewWindow().setSize(
-            new PhysicalSize(nextSize + 40, nextSize + 70)
+            new PhysicalSize(nextSize + 40, nextSize + 96)
           );
         } catch {
           // ignore
@@ -424,6 +498,66 @@ export const AvatarWindow: React.FC<AvatarWindowProps> = ({ settings }) => {
       await skydeskApi.handleMenuAction(id);
     }
   };
+
+  const activeSavedIndex = findActiveSavedAvatarIndex(
+    savedAvatars,
+    settings.avatar,
+    selectedSavedId
+  );
+  const activeSavedAvatar =
+    activeSavedIndex >= 0 ? savedAvatars[activeSavedIndex] : null;
+
+  const flushSettingsPersist = useCallback(async () => {
+    if (persistingSettingsRef.current) return;
+    persistingSettingsRef.current = true;
+    try {
+      while (latestPendingSettingsRef.current) {
+        const next = latestPendingSettingsRef.current;
+        latestPendingSettingsRef.current = null;
+        if (isTauriRuntime()) {
+          await skydeskApi.saveSettings(next);
+        }
+      }
+    } catch {
+      // ignore persistence errors in overlay
+    } finally {
+      persistingSettingsRef.current = false;
+    }
+  }, []);
+
+  const handleSwitchSavedAvatar = useCallback(
+    (direction: -1 | 1) => {
+      const nextIdx = getNextSavedAvatarIndex(
+        savedAvatars.length,
+        activeSavedIndex,
+        direction
+      );
+      if (nextIdx < 0) return;
+      const target = savedAvatars[nextIdx];
+      setSelectedSavedId(target.id);
+
+      const nextSettings: AppSettings = {
+        ...settings,
+        avatar: {
+          ...settings.avatar,
+          customAvatarPath: target.imageDataUrl,
+          customImageTransform: target.customImageTransform,
+          faceOverlayTransform: target.faceOverlayTransform,
+        },
+      };
+
+      onSettingsSaved?.(nextSettings);
+      latestPendingSettingsRef.current = nextSettings;
+      void flushSettingsPersist();
+    },
+    [
+      savedAvatars,
+      activeSavedIndex,
+      settings,
+      onSettingsSaved,
+      flushSettingsPersist,
+    ]
+  );
 
   return (
     <main
@@ -554,6 +688,51 @@ export const AvatarWindow: React.FC<AvatarWindowProps> = ({ settings }) => {
           className="absolute bottom-1 right-1 h-4 w-4 cursor-nwse-resize rounded-full border border-white/80 bg-sky-500/80 opacity-0 shadow transition group-hover:opacity-100 focus-visible:opacity-100"
         />
       </div>
+
+      {/* Saved Avatar Switch Arrows */}
+      {savedAvatars.length > 0 && (
+        <div
+          data-no-drag
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          className="mt-1 flex max-w-full items-center gap-0.5 rounded-full border border-slate-200/70 bg-white/85 px-1 py-0.5 text-[10px] font-medium text-slate-700 shadow-sm backdrop-blur-md transition hover:bg-white dark:border-slate-700/70 dark:bg-slate-900/85 dark:text-slate-200 dark:hover:bg-slate-900"
+        >
+          <button
+            type="button"
+            data-no-drag
+            aria-label="Previous saved avatar"
+            title="Previous saved avatar"
+            onClick={() => handleSwitchSavedAvatar(-1)}
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full hover:bg-sky-500/15 active:scale-95"
+          >
+            <ChevronLeft className="h-3.5 w-3.5" />
+          </button>
+          <span
+            title={
+              activeSavedAvatar
+                ? `${activeSavedAvatar.name} (${activeSavedIndex + 1}/${savedAvatars.length})`
+                : `Switch saved avatars (${savedAvatars.length})`
+            }
+            className="max-w-[110px] truncate px-1 text-center select-none"
+          >
+            {activeSavedAvatar
+              ? savedAvatars.length > 1
+                ? `${activeSavedAvatar.name} (${activeSavedIndex + 1}/${savedAvatars.length})`
+                : activeSavedAvatar.name
+              : `Avatars (${savedAvatars.length})`}
+          </span>
+          <button
+            type="button"
+            data-no-drag
+            aria-label="Next saved avatar"
+            title="Next saved avatar"
+            onClick={() => handleSwitchSavedAvatar(1)}
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full hover:bg-sky-500/15 active:scale-95"
+          >
+            <ChevronRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Accessible HTML Context Menu Popover Fallback */}
       <div

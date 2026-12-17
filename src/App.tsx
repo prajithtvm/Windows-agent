@@ -117,7 +117,7 @@ export const App: React.FC = () => {
   }, []);
 
   if (role === "avatar") {
-    return <AvatarWindow settings={settings} />;
+    return <AvatarWindow settings={settings} onSettingsSaved={setSettings} />;
   }
   if (role === "settings") {
     return <SettingsWindow settings={settings} onSettingsSaved={setSettings} />;

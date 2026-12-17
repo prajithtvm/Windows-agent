@@ -1467,6 +1467,7 @@ fn import_custom_avatar(
 
 #[tauri::command]
 fn save_custom_avatar_preset(
+    app: AppHandle,
     state: State<'_, AppState>,
     name: String,
     image_data_url: String,
@@ -1526,6 +1527,7 @@ fn save_custom_avatar_preset(
         let _ = std::fs::write(repo_avatars.join(format!("{id}.json")), &meta_json);
     }
 
+    let _ = app.emit("skydesk://avatars-updated", ());
     Ok(entry)
 }
 
@@ -1588,7 +1590,11 @@ async fn list_custom_avatar_presets(
 }
 
 #[tauri::command]
-fn delete_custom_avatar_preset(state: State<'_, AppState>, id: String) -> Result<(), String> {
+fn delete_custom_avatar_preset(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
     let avatars_dir = state.data_dir.join("avatars");
     let meta_path = avatars_dir.join(format!("{id}.json"));
     if let Ok(raw) = std::fs::read_to_string(&meta_path) {
@@ -1597,6 +1603,7 @@ fn delete_custom_avatar_preset(state: State<'_, AppState>, id: String) -> Result
         }
     }
     let _ = std::fs::remove_file(&meta_path);
+    let _ = app.emit("skydesk://avatars-updated", ());
     Ok(())
 }
 
@@ -1655,7 +1662,7 @@ pub fn run() {
             if let Some(avatar_win) = app.get_webview_window("avatar") {
                 let _ = avatar_win.set_always_on_top(settings.always_on_top);
                 let size = settings.avatar.size.clamp(120, 420);
-                let _ = avatar_win.set_size(PhysicalSize::new(size + 40, size + 70));
+                let _ = avatar_win.set_size(PhysicalSize::new(size + 40, size + 96));
                 if settings.remember_avatar_position {
                     if let (Some(x), Some(y)) = (settings.avatar.pos_x, settings.avatar.pos_y) {
                         let _ = avatar_win.set_position(PhysicalPosition::new(x, y));
